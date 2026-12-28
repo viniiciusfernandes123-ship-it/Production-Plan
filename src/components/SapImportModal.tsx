@@ -36,7 +36,8 @@ interface SapImportModalProps {
     preview: SapImportPreview;
     ops: SapVolumeUpdateOp[];
   }) => Promise<SapImportHistoryRecord>;
-  onClose: () => void;
+  onClose?: () => void;
+  embedded?: boolean;
 }
 
 function formatFileSize(bytes: number): string {
@@ -147,6 +148,7 @@ export function SapImportModal({
   history,
   onConfirmImport,
   onClose,
+  embedded = false,
 }: SapImportModalProps) {
   const [activeTab, setActiveTab] = useState<'import' | 'history'>('import');
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -253,31 +255,43 @@ export function SapImportModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-3 sm:p-4"
-      role="dialog"
-      aria-modal="true"
+      className={
+        embedded
+          ? 'w-full'
+          : 'fixed inset-0 z-50 flex items-center justify-center bg-slate-900/45 p-3 sm:p-4'
+      }
+      role={embedded ? 'region' : 'dialog'}
+      aria-modal={embedded ? undefined : 'true'}
       aria-label="Atualizar Realizado PI - SAP"
     >
-      <div className="w-full max-w-[1220px] max-h-[92vh] bg-white border border-slate-300 rounded-md shadow-2xl flex flex-col overflow-hidden">
+      <div
+        className={
+          embedded
+            ? 'w-full bg-white border border-slate-200 rounded-lg shadow-sm flex flex-col overflow-hidden'
+            : 'w-full max-w-[1220px] max-h-[92vh] bg-white border border-slate-300 rounded-md shadow-2xl flex flex-col overflow-hidden'
+        }
+      >
         {/* Header */}
-        <div className="px-5 py-3.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+        <div className="px-5 py-3.5 bg-slate-50/80 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
           <div className="min-w-0">
             <h2 className="text-sm font-semibold text-slate-900 font-display flex items-center gap-2">
               <FileSpreadsheet className="w-4 h-4 text-blue-700 shrink-0" />
-              Atualizar Realizado PI - SAP
+              {embedded ? 'Painel 1 — Atualizar Realizado PI' : 'Atualizar Realizado PI - SAP'}
             </h2>
             <p className="text-[11px] text-slate-500 mt-0.5">
               Validação cruzada obrigatória de <strong className="text-slate-700">Ordem</strong>, <strong className="text-slate-700">SKU (Material)</strong> e <strong className="text-slate-700">Produto (Texto breve material)</strong> antes de atualizar <strong className="text-slate-700">Volume realizado PI (Doses)</strong>.
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label="Fechar janela SAP"
-            className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-colors cursor-pointer shrink-0"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          {!embedded && onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              aria-label="Fechar janela SAP"
+              className="p-1.5 text-slate-500 hover:text-slate-900 hover:bg-slate-200/70 rounded transition-colors cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
 
         {/* Mode Tabs */}
@@ -494,7 +508,7 @@ export function SapImportModal({
                     <div className="flex items-start gap-2">
                       <ShieldCheck className="w-4 h-4 text-blue-700 shrink-0 mt-0.5" />
                       <span>
-                        Atualização semiautomática e exclusiva de <strong>Volume realizado PI (Doses)</strong> (unidade <strong>DO</strong>). Descrições equivalentes do produto são reconhecidas apenas via associações cadastradas em <strong>Produtos</strong>.
+                        Atualização semiautomática de <strong>Volume realizado PI (Doses)</strong> (unidade <strong>DO</strong>). Quando o volume for maior que zero, <strong>Status PI</strong> é atualizado automaticamente para <strong>Análise CQ</strong>.
                       </span>
                     </div>
                     <div className="flex items-center gap-3 shrink-0">
@@ -688,6 +702,11 @@ export function SapImportModal({
                                     <div className="text-[11px] text-slate-600 mt-1 leading-snug">
                                       {item.statusMessage}
                                     </div>
+                                    {item.shouldUpdateStatusPi && (
+                                      <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
+                                        Status PI: {item.currentStatusPi || '—'} → {item.newStatusPi}
+                                      </div>
+                                    )}
                                   </td>
                                 </tr>
                               ))}
@@ -821,6 +840,9 @@ export function SapImportModal({
                                     <th className="px-2.5 py-1.5 font-medium text-slate-600 text-right">
                                       Novo valor
                                     </th>
+                                    <th className="px-2.5 py-1.5 font-medium text-slate-600">
+                                      Status PI
+                                    </th>
                                   </tr>
                                 </thead>
                                 <tbody className="divide-y divide-slate-100">
@@ -834,6 +856,17 @@ export function SapImportModal({
                                       </td>
                                       <td className="px-2.5 py-1.5 font-mono tabular-nums font-medium text-emerald-800 text-right">
                                         {formatVolumeCell(c.newValue)}
+                                      </td>
+                                      <td className="px-2.5 py-1.5 text-[11px] whitespace-nowrap">
+                                        {c.newStatusPi && c.newStatusPi !== (c.previousStatusPi ?? '') ? (
+                                          <span className="text-amber-900 font-medium">
+                                            {c.previousStatusPi || '—'} → {c.newStatusPi}
+                                          </span>
+                                        ) : (
+                                          <span className="text-slate-500">
+                                            {c.newStatusPi || c.previousStatusPi || '—'}
+                                          </span>
+                                        )}
                                       </td>
                                     </tr>
                                   ))}
@@ -857,7 +890,7 @@ export function SapImportModal({
             {activeTab === 'import' && preview && !completedRecord ? (
               <span>
                 {preview.summary.readyToUpdate > 0
-                  ? `${preview.summary.readyToUpdate} registro(s) APROVADO(S) pronto(s) para atualizar exclusivamente "Volume realizado PI (Doses)".`
+                  ? `${preview.summary.readyToUpdate} registro(s) APROVADO(S) pronto(s) para atualizar "Volume realizado PI (Doses)" (e "Status PI" para "Análise CQ" quando volume > 0).`
                   : 'Nenhum registro aprovado para atualização.'}
               </span>
             ) : (
@@ -866,14 +899,26 @@ export function SapImportModal({
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={onClose}
-              disabled={committing}
-              className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 rounded transition-colors cursor-pointer"
-            >
-              {completedRecord ? 'Fechar' : 'Cancelar'}
-            </button>
+            {!embedded && onClose && (
+              <button
+                type="button"
+                onClick={onClose}
+                disabled={committing}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 rounded transition-colors cursor-pointer"
+              >
+                {completedRecord ? 'Fechar' : 'Cancelar'}
+              </button>
+            )}
+            {embedded && activeTab === 'import' && selectedFile && !completedRecord && (
+              <button
+                type="button"
+                onClick={resetSelection}
+                disabled={committing}
+                className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-200/70 disabled:opacity-50 rounded transition-colors cursor-pointer"
+              >
+                Limpar seleção
+              </button>
+            )}
 
             {activeTab === 'import' && preview && !completedRecord && (
               <button

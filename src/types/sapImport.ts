@@ -6,6 +6,8 @@ export interface SapRawRow {
   material: string;
   textoBreve: string;
   qtdFornecida: string;
+  qtdFornecidaCellType?: 'n' | 's' | 'other';
+  qtdFornecidaNumeric?: number;
   unidadeMedida: string;
 }
 
@@ -44,6 +46,7 @@ export type SapInconsistencyCode =
   | 'duplicate_conflict'
   | 'invalid_quantity'
   | 'empty_quantity'
+  | 'ambiguous_quantity'
   | 'incompatible_unit'
   | 'ambiguous_base_match'
   | 'missing_order'
@@ -72,6 +75,9 @@ export interface SapPreviewItem {
   matchedRowId: string | null;
   currentVolume: string;
   newVolume: string;
+  currentStatusPi: string;
+  newStatusPi: string;
+  shouldUpdateStatusPi: boolean;
   status: SapValidationStatus;
   validationResult: SapValidationResult;
   tone: SapTone;
@@ -107,6 +113,8 @@ export interface SapImportAuditChange {
   produto: string;
   previousValue: string;
   newValue: string;
+  previousStatusPi?: string;
+  newStatusPi?: string;
 }
 
 export interface SapImportHistoryRecord {
@@ -128,5 +136,7 @@ export interface SapImportHistoryRecord {
 export interface SapVolumeUpdateOp {
   rowId: string;
   newVolumeRealizadoPiDoses: string;
+  shouldUpdateStatusPi: boolean;
+  newStatusPi: string;
   change: SapImportAuditChange;
 }

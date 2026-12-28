@@ -30,6 +30,41 @@ function readCellText(cell: XLSX.CellObject | undefined, preserveLeadingZeros: b
 }
 
 /**
+ * Lê células de quantidade (Qtd.fornecida) sem depender da formatação de exibição (cell.w)
+ * quando a célula do Excel for numérica (`cell.t === 'n'`), evitando que separadores de milhar
+ * em padrão US (ex.: "49,000") sejam confundidos com decimais.
+ */
+function readQuantityCell(cell: XLSX.CellObject | undefined): {
+  text: string;
+  cellType: 'n' | 's' | 'other';
+  numericValue?: number;
+} {
+  if (!cell || cell.v === undefined || cell.v === null) {
+    return { text: '', cellType: 'other' };
+  }
+  if (cell.t === 'n' && typeof cell.v === 'number' && Number.isFinite(cell.v)) {
+    const exactText = Number.isSafeInteger(cell.v) ? cell.v.toFixed(0) : String(cell.v);
+    return {
+      text: exactText,
+      cellType: 'n',
+      numericValue: cell.v,
+    };
+  }
+  if (cell.t === 's') {
+    return {
+      text: String(cell.v),
+      cellType: 's',
+    };
+  }
+  const fallback =
+    typeof cell.w === 'string' && cell.w.trim().length > 0 ? cell.w : String(cell.v);
+  return {
+    text: fallback,
+    cellType: 'other',
+  };
+}
+
+/**
  * Lê relatório Excel (.xlsx / .xls) do SAP identificando colunas dinamicamente
  * pelo nome do cabeçalho (independente da ordem das colunas e de linhas de título acima).
  */
@@ -133,7 +168,12 @@ export function parseSapExcelBuffer(buffer: ArrayBuffer | Uint8Array, fileName: 
     const ordem = get('ordem', true);
     const material = get('material', true);
     const textoBreve = get('textoBreve', false);
-    const qtdFornecida = get('qtdFornecida', false);
+    const qtdCol = bestMap['qtdFornecida'];
+    const qtdCell = qtdCol
+      ? (sheet[XLSX.utils.encode_cell({ r, c: qtdCol.columnIndex })] as XLSX.CellObject | undefined)
+      : undefined;
+    const qtdInfo = readQuantityCell(qtdCell);
+    const qtdFornecida = qtdInfo.text;
     const unidadeMedida = get('unidadeMedida', false);
 
     // Ignora linhas totalmente em branco
@@ -152,6 +192,8 @@ export function parseSapExcelBuffer(buffer: ArrayBuffer | Uint8Array, fileName: 
       material,
       textoBreve,
       qtdFornecida,
+      qtdFornecidaCellType: qtdInfo.cellType,
+      ...(qtdInfo.numericValue !== undefined ? { qtdFornecidaNumeric: qtdInfo.numericValue } : {}),
       unidadeMedida,
     });
   }

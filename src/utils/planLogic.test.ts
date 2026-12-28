@@ -408,10 +408,16 @@ test('updates conversion when source changes, clears auto target on empty source
   assert.deepEqual(computeCellUpdatePatch(row, 'volumeRealizadoPiDoses', '40000'), {
     volumeRealizadoPiDoses: '40000',
     shsRealizadosPi: '2000',
+    statusPi: 'Análise CQ',
   });
   assert.deepEqual(computeCellUpdatePatch(row, 'volumePaDoses', '15.000'), {
     volumePaDoses: '15000',
     volumePaSh: '750',
+  });
+  const rowWithPaSh = createEmptyRow(0, { volumePaDoses: '15000', volumePaSh: '750' });
+  assert.deepEqual(computeCellUpdatePatch(rowWithPaSh, 'volumePaL', '1500'), {
+    volumePaL: '1500',
+    statusPa: 'Finalizado',
   });
 
   // Auto-calculated target updates when source changes (preserving filled planoDemandaPaDoses)
@@ -453,6 +459,7 @@ test('updates conversion when source changes, clears auto target on empty source
   });
   assert.deepEqual(computeCellUpdatePatch(withManual, 'volumeRealizadoPiDoses', '42000'), {
     volumeRealizadoPiDoses: '42000',
+    statusPi: 'Análise CQ',
   });
   assert.deepEqual(computeCellUpdatePatch(withManual, 'volumePaDoses', ''), {
     volumePaDoses: '',

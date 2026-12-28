@@ -1,21 +1,56 @@
 {
   "entities": {
+    "AuthorizedUser": {
+      "title": "AuthorizedUser",
+      "description": "Registro centralizado de controle de acesso baseado em e-mail Google autenticado (RBAC).",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "description": "Identificador fixo do workspace compartilhado (main).", "maxLength": 32 },
+        "email": { "type": "string", "description": "E-mail corporativo em minúsculas.", "minLength": 5, "maxLength": 100 },
+        "role": { "type": "string", "enum": ["admin", "planner", "viewer"], "description": "Perfil de acesso atribuído." },
+        "active": { "type": "boolean", "description": "Indica se o acesso está ativo." },
+        "displayName": { "type": "string", "description": "Nome opcional de exibição.", "maxLength": 160 },
+        "createdByEmail": { "type": "string", "description": "E-mail do administrador que cadastrou (imutável).", "maxLength": 100 },
+        "updatedByEmail": { "type": "string", "description": "E-mail do último administrador que alterou.", "maxLength": 100 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação (imutável)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na última atualização." }
+      },
+      "required": ["workspaceId", "email", "role", "active", "displayName", "createdByEmail", "updatedByEmail", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Registro imutável (append-only) de auditoria das alterações operacionais e de permissões.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "description": "Identificador fixo do workspace compartilhado (main).", "maxLength": 32 },
+        "actorUid": { "type": "string", "description": "UID do usuário autenticado.", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorEmail": { "type": "string", "description": "E-mail verificado do usuário que realizou a ação.", "minLength": 5, "maxLength": 100 },
+        "action": {
+          "type": "string",
+          "enum": ["cell_edit", "batch_edit", "row_create", "row_duplicate", "row_delete", "mixed_order_create", "excel_import", "sap_pi_import", "sap_pa_import", "product_create", "product_update", "product_delete", "user_create", "user_update", "user_revoke", "migration"],
+          "description": "Tipo da operação registrada."
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["plan_row", "product", "sap_pi", "sap_pa", "excel", "user", "workspace"],
+          "description": "Entidade afetada."
+        },
+        "targetId": { "type": "string", "description": "Identificador do registro afetado.", "maxLength": 128 },
+        "targetLabel": { "type": "string", "description": "Rótulo legível (Ordem, Lote, Produto, E-mail).", "maxLength": 240 },
+        "summary": { "type": "string", "description": "Descrição resumida da operação.", "maxLength": 500 },
+        "previousValue": { "type": "string", "description": "Valor anterior resumido.", "maxLength": 1000 },
+        "newValue": { "type": "string", "description": "Novo valor resumido.", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor (imutável)." }
+      },
+      "required": ["workspaceId", "actorUid", "actorEmail", "action", "targetType", "targetId", "targetLabel", "summary", "previousValue", "newValue", "createdAt"]
+    },
     "ProductionPlanRow": {
       "title": "ProductionPlanRow",
       "description": "Linha operacional completa do plano de produção (36 colunas contínuas cobrindo PI, PA e registros de perdas/impactos). Campos de texto preservam zeros à esquerda.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "description": "UID do usuário proprietário do registro.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "rowOrder": {
-          "type": "number",
-          "description": "Posição ordinal da linha na planilha."
-        },
+        "ownerId": { "type": "string", "description": "UID do usuário criador do registro.", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "rowOrder": { "type": "number", "description": "Posição ordinal da linha na planilha." },
         "skuPi": { "type": "string", "description": "1. SKU PI", "maxLength": 120 },
         "biorreator": { "type": "string", "description": "2. Biorreator", "maxLength": 120 },
         "produto": { "type": "string", "description": "3. Produto", "maxLength": 240 },
@@ -52,58 +87,76 @@
         "perdaPaDoses": { "type": "string", "description": "34. Volume (Doses) (PA)", "maxLength": 64 },
         "tipoPerdaPa": { "type": "string", "description": "35. Tipo de perda (PA)", "maxLength": 160 },
         "comentariosPa": { "type": "string", "description": "36. Comentários (PA)", "maxLength": 2000 },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Timestamp do servidor na criação (imutável)."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Timestamp do servidor na última atualização."
-        }
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação (imutável)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na última atualização." }
       },
       "required": [
-        "ownerId",
-        "rowOrder",
-        "skuPi",
-        "biorreator",
-        "produto",
-        "planoDemandaPiDoses",
-        "planoDemandaPiSh",
-        "planoVolumePiDoses",
-        "planoVolumePiSache",
-        "volumeRealizadoPiDoses",
-        "semanaPi",
-        "dataEnvasePi",
-        "ordemPi",
-        "lotePi",
-        "maquinaEnvase",
-        "statusPi",
-        "skuPa",
-        "shsRealizadosPi",
-        "planoDemandaPaDoses",
-        "planoVolumePaDoses",
-        "semanaPa",
-        "previsaoLiberacaoPa",
-        "dataRealizadoPa",
-        "ordemPa",
-        "lotePa",
-        "volumePaDoses",
-        "volumePaSh",
-        "volumePaL",
-        "statusPa",
-        "detalhesPlano",
-        "perdaPiLitros",
-        "perdaPiDoses",
-        "tipoPerdaPi",
-        "comentariosPi",
-        "perdaPaLitros",
-        "perdaPaDoses",
-        "tipoPerdaPa",
-        "comentariosPa",
-        "createdAt",
-        "updatedAt"
+        "ownerId", "rowOrder", "skuPi", "biorreator", "produto", "planoDemandaPiDoses", "planoDemandaPiSh",
+        "planoVolumePiDoses", "planoVolumePiSache", "volumeRealizadoPiDoses", "semanaPi", "dataEnvasePi",
+        "ordemPi", "lotePi", "maquinaEnvase", "statusPi", "skuPa", "shsRealizadosPi", "planoDemandaPaDoses",
+        "planoVolumePaDoses", "semanaPa", "previsaoLiberacaoPa", "dataRealizadoPa", "ordemPa", "lotePa",
+        "volumePaDoses", "volumePaSh", "volumePaL", "statusPa", "detalhesPlano", "perdaPiLitros", "perdaPiDoses",
+        "tipoPerdaPi", "comentariosPi", "perdaPaLitros", "perdaPaDoses", "tipoPerdaPa", "comentariosPa",
+        "createdAt", "updatedAt"
+      ]
+    },
+    "WorkspacePlanRow": {
+      "title": "WorkspacePlanRow",
+      "description": "Linha compartilhada do plano de produção (36 colunas) acessível conforme o perfil RBAC do usuário.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "description": "Identificador fixo do workspace compartilhado (main).", "maxLength": 32 },
+        "ownerId": { "type": "string", "description": "UID do usuário criador (imutável).", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByEmail": { "type": "string", "description": "E-mail do último usuário que alterou.", "maxLength": 100 },
+        "rowOrder": { "type": "number", "description": "Posição ordinal da linha na planilha." },
+        "skuPi": { "type": "string", "description": "1. SKU PI", "maxLength": 120 },
+        "biorreator": { "type": "string", "description": "2. Biorreator", "maxLength": 120 },
+        "produto": { "type": "string", "description": "3. Produto", "maxLength": 240 },
+        "planoDemandaPiDoses": { "type": "string", "description": "4. Plano Demanda PI (Doses)", "maxLength": 64 },
+        "planoDemandaPiSh": { "type": "string", "description": "5. Plano Demanda PI (SH)", "maxLength": 64 },
+        "planoVolumePiDoses": { "type": "string", "description": "6. Plano Volume PI (Doses)", "maxLength": 64 },
+        "planoVolumePiSache": { "type": "string", "description": "7. Plano Volume PI (Sachê)", "maxLength": 64 },
+        "volumeRealizadoPiDoses": { "type": "string", "description": "8. Volume realizado PI (Doses)", "maxLength": 64 },
+        "semanaPi": { "type": "string", "description": "9. Semana (PI)", "maxLength": 64 },
+        "dataEnvasePi": { "type": "string", "description": "10. Data de envase (PI)", "maxLength": 32 },
+        "ordemPi": { "type": "string", "description": "11. Ordem (PI)", "maxLength": 120 },
+        "lotePi": { "type": "string", "description": "12. Lote (PI)", "maxLength": 120 },
+        "maquinaEnvase": { "type": "string", "description": "13. Máquina de Envase", "maxLength": 120 },
+        "statusPi": { "type": "string", "description": "14. Status PI", "maxLength": 80 },
+        "skuPa": { "type": "string", "description": "15. SKU PA", "maxLength": 120 },
+        "shsRealizadosPi": { "type": "string", "description": "16. SH's Realizados (PI)", "maxLength": 64 },
+        "planoDemandaPaDoses": { "type": "string", "description": "17. Plano Demanda PA (Doses)", "maxLength": 64 },
+        "planoVolumePaDoses": { "type": "string", "description": "18. Plano Volume PA (Doses)", "maxLength": 64 },
+        "semanaPa": { "type": "string", "description": "19. Semana (PA)", "maxLength": 64 },
+        "previsaoLiberacaoPa": { "type": "string", "description": "20. Previsão de liberação (PA)", "maxLength": 32 },
+        "dataRealizadoPa": { "type": "string", "description": "21. Data Realizado (PA)", "maxLength": 32 },
+        "ordemPa": { "type": "string", "description": "22. Ordem (PA)", "maxLength": 120 },
+        "lotePa": { "type": "string", "description": "23. Lote (PA)", "maxLength": 120 },
+        "volumePaDoses": { "type": "string", "description": "24. Volume PA (Doses)", "maxLength": 64 },
+        "volumePaSh": { "type": "string", "description": "25. Volume PA (SH)", "maxLength": 64 },
+        "volumePaL": { "type": "string", "description": "26. Volume PA (L)", "maxLength": 64 },
+        "statusPa": { "type": "string", "description": "27. Status PA", "maxLength": 80 },
+        "detalhesPlano": { "type": "string", "description": "28. Detalhes de plano", "maxLength": 2000 },
+        "perdaPiLitros": { "type": "string", "description": "29. Volumes (Litros) (PI)", "maxLength": 64 },
+        "perdaPiDoses": { "type": "string", "description": "30. Volume (Doses) (PI)", "maxLength": 64 },
+        "tipoPerdaPi": { "type": "string", "description": "31. Tipo de perda (PI)", "maxLength": 160 },
+        "comentariosPi": { "type": "string", "description": "32. Comentários (PI)", "maxLength": 2000 },
+        "perdaPaLitros": { "type": "string", "description": "33. Volumes (Litros) (PA)", "maxLength": 64 },
+        "perdaPaDoses": { "type": "string", "description": "34. Volume (Doses) (PA)", "maxLength": 64 },
+        "tipoPerdaPa": { "type": "string", "description": "35. Tipo de perda (PA)", "maxLength": 160 },
+        "comentariosPa": { "type": "string", "description": "36. Comentários (PA)", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação (imutável)." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na última atualização." }
+      },
+      "required": [
+        "workspaceId", "ownerId", "updatedByEmail", "rowOrder", "skuPi", "biorreator", "produto",
+        "planoDemandaPiDoses", "planoDemandaPiSh", "planoVolumePiDoses", "planoVolumePiSache",
+        "volumeRealizadoPiDoses", "semanaPi", "dataEnvasePi", "ordemPi", "lotePi", "maquinaEnvase",
+        "statusPi", "skuPa", "shsRealizadosPi", "planoDemandaPaDoses", "planoVolumePaDoses",
+        "semanaPa", "previsaoLiberacaoPa", "dataRealizadoPa", "ordemPa", "lotePa", "volumePaDoses",
+        "volumePaSh", "volumePaL", "statusPa", "detalhesPlano", "perdaPiLitros", "perdaPiDoses",
+        "tipoPerdaPi", "comentariosPi", "perdaPaLitros", "perdaPaDoses", "tipoPerdaPa", "comentariosPa",
+        "createdAt", "updatedAt"
       ]
     },
     "ProductCatalogItem": {
@@ -111,113 +164,162 @@
       "description": "Cadastro de produto real com SKU PI, SKU PA Nacional padrão, variantes regionais de SKU PA e volume padrão PI em doses.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "description": "UID do usuário proprietário do cadastro.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
+        "ownerId": { "type": "string", "description": "UID do usuário criador.", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "name": { "type": "string", "description": "Nome do produto", "minLength": 1, "maxLength": 240 },
         "skuPi": { "type": "string", "description": "SKU PI padrão", "maxLength": 120 },
         "skuPaNacional": { "type": "string", "description": "SKU PA Nacional padrão inicial", "maxLength": 120 },
-        "skuPaVariants": {
-          "type": "array",
-          "description": "Lista de SKUs PA compatíveis com rótulo de mercado (ex.: Nacional, Paraguai, Europa)."
-        },
+        "skuPaVariants": { "type": "array", "description": "Lista de SKUs PA compatíveis." },
         "volumePadraoPi": { "type": "string", "description": "Volume padrão PI (Doses)", "maxLength": 64 },
-        "sapAliases": {
-          "type": "array",
-          "description": "Lista opcional (máx. 30) de descrições SAP equivalentes (Texto breve material) previamente cadastradas."
-        },
-        "isSystemDefault": { "type": "boolean", "description": "Indica se é um dos produtos padrão iniciais." },
-        "createdAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Timestamp do servidor na criação (imutável)."
-        },
-        "updatedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Timestamp do servidor na última atualização."
-        }
+        "sapAliases": { "type": "array", "description": "Descrições SAP equivalentes (máx. 30)." },
+        "isSystemDefault": { "type": "boolean", "description": "Indica se é produto padrão inicial." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na atualização." }
       },
-      "required": [
-        "ownerId",
-        "name",
-        "skuPi",
-        "skuPaNacional",
-        "skuPaVariants",
-        "volumePadraoPi",
-        "isSystemDefault",
-        "createdAt",
-        "updatedAt"
-      ]
+      "required": ["ownerId", "name", "skuPi", "skuPaNacional", "skuPaVariants", "volumePadraoPi", "isSystemDefault", "createdAt", "updatedAt"]
+    },
+    "WorkspaceProductItem": {
+      "title": "WorkspaceProductItem",
+      "description": "Produto compartilhado do workspace gerenciado por administradores e planejadores.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "description": "Identificador fixo do workspace (main).", "maxLength": 32 },
+        "ownerId": { "type": "string", "description": "UID do criador (imutável).", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByEmail": { "type": "string", "description": "E-mail de quem atualizou por último.", "maxLength": 100 },
+        "name": { "type": "string", "description": "Nome do produto", "minLength": 1, "maxLength": 240 },
+        "skuPi": { "type": "string", "description": "SKU PI padrão", "maxLength": 120 },
+        "skuPaNacional": { "type": "string", "description": "SKU PA Nacional", "maxLength": 120 },
+        "skuPaVariants": { "type": "array", "description": "Variantes de SKU PA (máx. 20)." },
+        "volumePadraoPi": { "type": "string", "description": "Volume padrão PI (Doses)", "maxLength": 64 },
+        "sapAliases": { "type": "array", "description": "Descrições SAP equivalentes (máx. 30)." },
+        "isSystemDefault": { "type": "boolean", "description": "Indica se é produto padrão inicial." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação." },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na atualização." }
+      },
+      "required": ["workspaceId", "ownerId", "updatedByEmail", "name", "skuPi", "skuPaNacional", "skuPaVariants", "volumePadraoPi", "isSystemDefault", "createdAt", "updatedAt"]
     },
     "SapImportAudit": {
       "title": "SapImportAudit",
-      "description": "Registro imutável de auditoria de importação de relatório SAP para atualização exclusiva de Volume realizado PI (Doses).",
+      "description": "Registro imutável de auditoria de importação SAP PI.",
       "type": "object",
       "properties": {
-        "ownerId": {
-          "type": "string",
-          "description": "UID do usuário responsável pela importação.",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$"
-        },
-        "fileName": {
-          "type": "string",
-          "description": "Nome do arquivo Excel importado.",
-          "minLength": 1,
-          "maxLength": 240
-        },
-        "userEmail": { "type": "string", "description": "E-mail do usuário responsável.", "maxLength": 160 },
-        "userName": { "type": "string", "description": "Nome do usuário responsável.", "maxLength": 160 },
-        "totalSapRows": { "type": "number", "description": "Total de linhas lidas do relatório SAP." },
-        "matchedInBase": { "type": "number", "description": "Total de registros correspondentes na base." },
-        "updatedCount": { "type": "number", "description": "Total de registros efetivamente atualizados." },
-        "unchangedCount": { "type": "number", "description": "Total de registros já atualizados (idempotente)." },
-        "notFoundCount": { "type": "number", "description": "Total de ordens não localizadas na base." },
-        "inconsistencyCount": { "type": "number", "description": "Total de registros bloqueados por inconsistências." },
-        "changes": {
-          "type": "array",
-          "description": "Lista limitada (máx. 490) das alterações com valor anterior e novo valor."
-        },
-        "importedAt": {
-          "type": "string",
-          "format": "date-time",
-          "description": "Timestamp do servidor da importação (imutável)."
-        }
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "totalSapRows": { "type": "number" },
+        "matchedInBase": { "type": "number" },
+        "updatedCount": { "type": "number" },
+        "unchangedCount": { "type": "number" },
+        "notFoundCount": { "type": "number" },
+        "inconsistencyCount": { "type": "number" },
+        "changes": { "type": "array" },
+        "importedAt": { "type": "string", "format": "date-time" }
       },
-      "required": [
-        "ownerId",
-        "fileName",
-        "userEmail",
-        "userName",
-        "totalSapRows",
-        "matchedInBase",
-        "updatedCount",
-        "unchangedCount",
-        "notFoundCount",
-        "inconsistencyCount",
-        "changes",
-        "importedAt"
-      ]
+      "required": ["ownerId", "fileName", "userEmail", "userName", "totalSapRows", "matchedInBase", "updatedCount", "unchangedCount", "notFoundCount", "inconsistencyCount", "changes", "importedAt"]
+    },
+    "WorkspaceSapImportAudit": {
+      "title": "WorkspaceSapImportAudit",
+      "description": "Registro imutável compartilhado de auditoria de importação SAP PI.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "totalSapRows": { "type": "number" },
+        "matchedInBase": { "type": "number" },
+        "updatedCount": { "type": "number" },
+        "unchangedCount": { "type": "number" },
+        "notFoundCount": { "type": "number" },
+        "inconsistencyCount": { "type": "number" },
+        "changes": { "type": "array" },
+        "importedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "fileName", "userEmail", "userName", "totalSapRows", "matchedInBase", "updatedCount", "unchangedCount", "notFoundCount", "inconsistencyCount", "changes", "importedAt"]
+    },
+    "SapPaImportAudit": {
+      "title": "SapPaImportAudit",
+      "description": "Registro imutável de auditoria de importação SAP PA.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "totalSapRows": { "type": "number" },
+        "validatedCount": { "type": "number" },
+        "updatedCount": { "type": "number" },
+        "unchangedCount": { "type": "number" },
+        "notFoundCount": { "type": "number" },
+        "divergenceCount": { "type": "number" },
+        "changes": { "type": "array" },
+        "importedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fileName", "userEmail", "userName", "totalSapRows", "validatedCount", "updatedCount", "unchangedCount", "notFoundCount", "divergenceCount", "changes", "importedAt"]
+    },
+    "WorkspaceSapPaImportAudit": {
+      "title": "WorkspaceSapPaImportAudit",
+      "description": "Registro imutável compartilhado de auditoria de importação SAP PA.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "userEmail": { "type": "string", "maxLength": 160 },
+        "userName": { "type": "string", "maxLength": 160 },
+        "totalSapRows": { "type": "number" },
+        "validatedCount": { "type": "number" },
+        "updatedCount": { "type": "number" },
+        "unchangedCount": { "type": "number" },
+        "notFoundCount": { "type": "number" },
+        "divergenceCount": { "type": "number" },
+        "changes": { "type": "array" },
+        "importedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "fileName", "userEmail", "userName", "totalSapRows", "validatedCount", "updatedCount", "unchangedCount", "notFoundCount", "divergenceCount", "changes", "importedAt"]
     }
   },
   "firestore": {
+    "/authorizedUsers/{emailId}": {
+      "schema": { "$ref": "#/entities/AuthorizedUser" },
+      "description": "Lista centralizada de usuários autorizados e perfis RBAC."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Histórico imutável de auditoria do painel."
+    },
+    "/workspacePlanRows/{rowId}": {
+      "schema": { "$ref": "#/entities/WorkspacePlanRow" },
+      "description": "Linhas compartilhadas do plano de produção (36 colunas)."
+    },
+    "/workspaceProducts/{productId}": {
+      "schema": { "$ref": "#/entities/WorkspaceProductItem" },
+      "description": "Cadastro compartilhado de produtos."
+    },
+    "/workspaceSapImports/{importId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSapImportAudit" },
+      "description": "Histórico imutável compartilhado de importações SAP PI."
+    },
+    "/workspaceSapPaImports/{importId}": {
+      "schema": { "$ref": "#/entities/WorkspaceSapPaImportAudit" },
+      "description": "Histórico imutável compartilhado de importações SAP PA."
+    },
     "/users/{userId}/planRows/{rowId}": {
       "schema": { "$ref": "#/entities/ProductionPlanRow" },
-      "description": "Linhas do plano de produção (36 colunas) pertencentes ao usuário autenticado."
+      "description": "Coleção legada por usuário preservada para migração."
     },
     "/users/{userId}/products/{productId}": {
       "schema": { "$ref": "#/entities/ProductCatalogItem" },
-      "description": "Cadastro editável de produtos reais pertencente ao usuário autenticado."
+      "description": "Coleção legada de produtos por usuário preservada para migração."
     },
     "/users/{userId}/sapImports/{importId}": {
       "schema": { "$ref": "#/entities/SapImportAudit" },
-      "description": "Histórico imutável de importações SAP pertencente ao usuário autenticado."
+      "description": "Histórico legado de importações SAP PI por usuário."
+    },
+    "/users/{userId}/sapPaImports/{importId}": {
+      "schema": { "$ref": "#/entities/SapPaImportAudit" },
+      "description": "Histórico legado de importações SAP PA por usuário."
     }
   }
 }

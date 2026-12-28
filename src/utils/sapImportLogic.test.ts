@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as XLSX from 'xlsx';
 import { PLAN_COLUMN_KEYS, type PlanRow } from '../types/plan';
-import { buildDemoRows, createNewPlanRow } from './planLogic';
+import { buildDemoRows, createNewPlanRow, formatIntegerWithThousandDots } from './planLogic';
 import { parseSapExcelBuffer } from './sapExcelParser';
 import {
   applySapVolumeUpdatesToRows,
@@ -82,9 +82,10 @@ test('2. Exact match update replaces volumeRealizadoPiDoses without summing or c
   const targetAfter = updated.find((r) => r.id === targetBefore.id)!;
 
   assert.equal(targetAfter.volumeRealizadoPiDoses, '51200'); // replaced, NOT 49600 + 51200
-  // Verify ALL other 35 columns (including shsRealizadosPi!) are 100% unchanged
+  assert.equal(targetAfter.statusPi, 'Análise CQ'); // auto-updated when volume > 0
+  // Verify ALL other 34 columns (including shsRealizadosPi!) are 100% unchanged
   for (const key of PLAN_COLUMN_KEYS) {
-    if (key === 'volumeRealizadoPiDoses') continue;
+    if (key === 'volumeRealizadoPiDoses' || key === 'statusPi') continue;
     assert.equal(targetAfter[key], targetBefore[key], `Field ${key} must not change`);
   }
   assert.equal(targetAfter.id, targetBefore.id);
@@ -252,11 +253,15 @@ test('8. Empty, non-numeric, and negative quantities are blocked', () => {
   assert.equal(preview.inconsistencies[1].inconsistencyCode, 'invalid_quantity');
   assert.equal(preview.inconsistencies[2].inconsistencyCode, 'invalid_quantity');
 
-  // Verify numeric parsing edge cases
+  // Verify numeric parsing edge cases (whole doses preserved; non-integer/ambiguous flagged for review)
   assert.equal(parseSapQuantity('50.027').storageValue, '50027');
-  assert.equal(parseSapQuantity('1.250.000,50').storageValue, '1250000,5');
   assert.equal(parseSapQuantity('0').storageValue, '0');
-  assert.equal(parseSapQuantity('50,027.50').storageValue, '50027,5');
+  assert.equal(parseSapQuantity('1.250.000,00').storageValue, '1250000');
+  assert.equal(parseSapQuantity('49,000.00').storageValue, '49000');
+  assert.equal(parseSapQuantity('1.250.000,50').ok, false);
+  assert.equal(parseSapQuantity('1.250.000,50').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('50,027.50').ok, false);
+  assert.equal(parseSapQuantity('50,027.50').errorCode, 'ambiguous_quantity');
 });
 
 // Scenario 9: Duplicate orders (conflicting vs identical)
@@ -552,4 +557,220 @@ test('12. Classifies APROVADO (green), ORDEM MISTA (yellow), DIVERGÊNCIA DE ORD
   assert.equal(preview.summary.readyToUpdate, 1);
   assert.equal(preview.summary.mixedOrderCount, 1);
   assert.equal(preview.summary.divergenceCount, 3);
+});
+
+// Scenario 13: Whole-dose Qtd.fornecida integrity (numeric Excel cells formatted with US commas,
+// Brazilian thousand-dot text strings, and blocking of ambiguous formats) across all 3 stages
+test('13. Preserves exact whole doses (49.000, 49.720, 105.000, 1.250.000, 850, 12.500) across read, preview, and save', () => {
+  const baseRows = [
+    createNewPlanRow(1, { ordemPi: '00090001', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(2, { ordemPi: '00090002', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(3, { ordemPi: '00090003', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(4, { ordemPi: '00090004', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(5, { ordemPi: '00090005', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(6, { ordemPi: '00090006', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(7, { ordemPi: '00090007', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+    createNewPlanRow(8, { ordemPi: '00090008', skuPi: '2000269', produto: 'MASTERFIX L PREMIER (2000 ML)' }),
+  ];
+
+  // Build workbook with mixed cell types:
+  // Rows 2-4: numeric Excel cells formatted with US '#,##0' (where SheetJS produces cell.w = "49,000", "49,720", "1,250,000")
+  // Rows 5-7: text Excel cells with pt-BR thousand dots ("105.000", "850", "12.500")
+  // Row 8: ambiguous text cell ("49,000") -> must be blocked as REVISÃO NECESSÁRIA (yellow)
+  // Row 9: non-integer numeric cell (49.72) -> must be blocked as REVISÃO NECESSÁRIA (yellow)
+  const ws = XLSX.utils.aoa_to_sheet([
+    ['Ordem', 'Material', 'Texto breve material', 'Qtd.fornecida', 'Unidade de medida'],
+    ['00090001', '2000269', 'MASTERFIX L PREMIER 2000 ML', 49000, 'DO'],
+    ['00090002', '2000269', 'MASTERFIX L PREMIER 2000 ML', 49720, 'DO'],
+    ['00090003', '2000269', 'MASTERFIX L PREMIER 2000 ML', 1250000, 'DO'],
+    ['00090004', '2000269', 'MASTERFIX L PREMIER 2000 ML', '105.000', 'DO'],
+    ['00090005', '2000269', 'MASTERFIX L PREMIER 2000 ML', '850', 'DO'],
+    ['00090006', '2000269', 'MASTERFIX L PREMIER 2000 ML', '12.500', 'DO'],
+    ['00090007', '2000269', 'MASTERFIX L PREMIER 2000 ML', '49,000', 'DO'],
+    ['00090008', '2000269', 'MASTERFIX L PREMIER 2000 ML', 49.72, 'DO'],
+  ]);
+  ws['D2'].z = '#,##0';
+  ws['D3'].z = '#,##0';
+  ws['D4'].z = '#,##0';
+  ws['D5'].t = 's';
+  ws['D6'].t = 's';
+  ws['D7'].t = 's';
+  ws['D8'].t = 's';
+
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'SAP');
+  const buf = XLSX.write(wb, { type: 'array', bookType: 'xlsx' }) as Uint8Array;
+
+  // Stage 1: File read
+  const parsed = parseSapExcelBuffer(buf, 'sap_qtd_inteiras.xlsx');
+  assert.equal(parsed.rows.length, 8);
+  assert.equal(parsed.rows[0].qtdFornecida, '49000');
+  assert.equal(parsed.rows[0].qtdFornecidaCellType, 'n');
+  assert.equal(parsed.rows[0].qtdFornecidaNumeric, 49000);
+  assert.equal(parsed.rows[1].qtdFornecida, '49720');
+  assert.equal(parsed.rows[2].qtdFornecida, '1250000');
+  assert.equal(parsed.rows[3].qtdFornecida, '105.000');
+  assert.equal(parsed.rows[3].qtdFornecidaCellType, 's');
+  assert.equal(parsed.rows[4].qtdFornecida, '850');
+  assert.equal(parsed.rows[5].qtdFornecida, '12.500');
+  assert.equal(parsed.rows[6].qtdFornecida, '49,000');
+  assert.equal(parsed.rows[7].qtdFornecidaCellType, 'n');
+  assert.equal(parsed.rows[7].qtdFornecidaNumeric, 49.72);
+
+  // Stage 2: Preview
+  const preview = buildSapImportPreview(parsed.rows, baseRows);
+  assert.equal(preview.summary.readyToUpdate, 6);
+  assert.equal(preview.summary.reviewCount, 2);
+  assert.equal(preview.summary.divergenceCount, 0);
+
+  const expectedValid: Array<[number, string, string]> = [
+    [0, '49000', '49.000'],
+    [1, '49720', '49.720'],
+    [2, '1250000', '1.250.000'],
+    [3, '105000', '105.000'],
+    [4, '850', '850'],
+    [5, '12500', '12.500'],
+  ];
+  for (const [idx, rawExpected, formattedExpected] of expectedValid) {
+    assert.equal(preview.items[idx].validationResult, 'APROVADO');
+    assert.equal(preview.items[idx].tone, 'green');
+    assert.equal(preview.items[idx].normalizedQuantity, rawExpected);
+    assert.equal(preview.items[idx].newVolume, rawExpected);
+    assert.equal(formatIntegerWithThousandDots(preview.items[idx].newVolume), formattedExpected);
+  }
+
+  // Ambiguous text "49,000" and non-integer numeric 49.72 are blocked for manual review
+  assert.equal(preview.items[6].validationResult, 'REVISÃO NECESSÁRIA');
+  assert.equal(preview.items[6].tone, 'yellow');
+  assert.equal(preview.items[6].inconsistencyCode, 'ambiguous_quantity');
+  assert.equal(preview.items[6].newVolume, '');
+  assert.equal(preview.items[7].validationResult, 'REVISÃO NECESSÁRIA');
+  assert.equal(preview.items[7].tone, 'yellow');
+  assert.equal(preview.items[7].inconsistencyCode, 'ambiguous_quantity');
+  assert.equal(preview.items[7].newVolume, '');
+  assert.equal(preview.inconsistencies.length, 2);
+
+  // Stage 3: Saved values in base
+  const ops = buildSapUpdateOperations(preview, baseRows);
+  assert.equal(ops.length, 6);
+  const updated = applySapVolumeUpdatesToRows(baseRows, ops);
+
+  assert.equal(updated[0].volumeRealizadoPiDoses, '49000');
+  assert.equal(formatIntegerWithThousandDots(updated[0].volumeRealizadoPiDoses), '49.000');
+  assert.equal(updated[1].volumeRealizadoPiDoses, '49720');
+  assert.equal(formatIntegerWithThousandDots(updated[1].volumeRealizadoPiDoses), '49.720');
+  assert.equal(updated[2].volumeRealizadoPiDoses, '1250000');
+  assert.equal(formatIntegerWithThousandDots(updated[2].volumeRealizadoPiDoses), '1.250.000');
+  assert.equal(updated[3].volumeRealizadoPiDoses, '105000');
+  assert.equal(formatIntegerWithThousandDots(updated[3].volumeRealizadoPiDoses), '105.000');
+  assert.equal(updated[4].volumeRealizadoPiDoses, '850');
+  assert.equal(formatIntegerWithThousandDots(updated[4].volumeRealizadoPiDoses), '850');
+  assert.equal(updated[5].volumeRealizadoPiDoses, '12500');
+  assert.equal(formatIntegerWithThousandDots(updated[5].volumeRealizadoPiDoses), '12.500');
+  // Ambiguous rows untouched
+  assert.equal(updated[6].volumeRealizadoPiDoses, '');
+  assert.equal(updated[7].volumeRealizadoPiDoses, '');
+
+  // Additional direct parse checks for ambiguous strings
+  assert.equal(parseSapQuantity('49,720').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('105,000').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('12,500').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('0.500').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('1234.567').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('49,5').errorCode, 'ambiguous_quantity');
+  assert.equal(parseSapQuantity('49.000,000').storageValue, '49000');
+  assert.equal(parseSapQuantity('1,250,000').storageValue, '1250000');
+  assert.equal(parseSapQuantity('49.000').storageValue, '49000');
+  assert.equal(parseSapQuantity('49.720').storageValue, '49720');
+  assert.equal(parseSapQuantity('105.000').storageValue, '105000');
+  assert.equal(parseSapQuantity('1.250.000').storageValue, '1250000');
+  assert.equal(parseSapQuantity('850').storageValue, '850');
+  assert.equal(parseSapQuantity('12.500').storageValue, '12500');
+});
+
+test('14. Auto-updates Status PI to "Análise CQ" when volume > 0, preserves status on 0, and supports status-only re-import', () => {
+  const rows = [
+    createNewPlanRow(0, {
+      ordemPi: '00091001',
+      skuPi: '2000269',
+      produto: 'MASTERFIX L PREMIER (2000 ML)',
+      statusPi: 'Envase programado',
+      volumeRealizadoPiDoses: '',
+    }),
+    createNewPlanRow(1, {
+      ordemPi: '00091002',
+      skuPi: '2000269',
+      produto: 'MASTERFIX L PREMIER (2000 ML)',
+      statusPi: 'Em análise',
+      volumeRealizadoPiDoses: '',
+    }),
+    createNewPlanRow(2, {
+      ordemPi: '00091003',
+      skuPi: '2000269',
+      produto: 'MASTERFIX L PREMIER (2000 ML)',
+      statusPi: 'Envase programado',
+      volumeRealizadoPiDoses: '49000', // already matches SAP, only status pending!
+    }),
+  ];
+
+  const sapRows = [
+    {
+      sourceRowNumber: 2,
+      ordem: '00091001',
+      material: '2000269',
+      textoBreve: 'MASTERFIX L PREMIER 2000 ML',
+      qtdFornecida: '50.000',
+      unidadeMedida: 'DO',
+    },
+    {
+      sourceRowNumber: 3,
+      ordem: '00091002',
+      material: '2000269',
+      textoBreve: 'MASTERFIX L PREMIER 2000 ML',
+      qtdFornecida: '0',
+      unidadeMedida: 'DO',
+    },
+    {
+      sourceRowNumber: 4,
+      ordem: '00091003',
+      material: '2000269',
+      textoBreve: 'MASTERFIX L PREMIER 2000 ML',
+      qtdFornecida: '49.000',
+      unidadeMedida: 'DO',
+    },
+  ];
+
+  const preview = buildSapImportPreview(sapRows, rows);
+  assert.equal(preview.summary.readyToUpdate, 3);
+  assert.equal(preview.items[0].shouldUpdateStatusPi, true);
+  assert.equal(preview.items[0].newStatusPi, 'Análise CQ');
+  assert.equal(preview.items[1].shouldUpdateStatusPi, false);
+  assert.equal(preview.items[2].shouldUpdateStatusPi, true);
+  assert.equal(preview.items[2].newStatusPi, 'Análise CQ');
+  assert.match(preview.items[2].statusMessage, /Análise CQ/);
+
+  const ops = buildSapUpdateOperations(preview, rows);
+  const updated = applySapVolumeUpdatesToRows(rows, ops, 555);
+  assert.equal(updated[0].volumeRealizadoPiDoses, '50000');
+  assert.equal(updated[0].statusPi, 'Análise CQ');
+  assert.equal(updated[1].volumeRealizadoPiDoses, '0');
+  assert.equal(updated[1].statusPi, 'Em análise'); // preserved!
+  assert.equal(updated[2].volumeRealizadoPiDoses, '49000');
+  assert.equal(updated[2].statusPi, 'Análise CQ'); // status-only update!
+
+  const history = buildSapImportHistoryRecord({
+    fileName: 'status_pi.xlsx',
+    userEmail: 'pcp@test.com',
+    userName: 'PCP',
+    preview,
+    ops,
+  });
+  assert.equal(history.changes[0].previousStatusPi, 'Envase programado');
+  assert.equal(history.changes[0].newStatusPi, 'Análise CQ');
+  assert.equal(history.changes[1].newStatusPi, 'Em análise');
+
+  // Re-importing again is now idempotent (Sem alteração)
+  const preview2 = buildSapImportPreview(sapRows, updated);
+  assert.equal(preview2.summary.readyToUpdate, 0);
+  assert.equal(preview2.summary.unchangedCount, 3);
 });

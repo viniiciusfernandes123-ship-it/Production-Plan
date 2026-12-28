@@ -1,29 +1,23 @@
-# Security Specification — Plano PCP (`planRows`)
+# Especificação de Segurança — Controle de Acesso e RBAC (`Plano PCP`)
 
-## 1. Data Invariants
+## 1. Invariantes de Dados
+1. **Identidade verificada**: Nenhuma leitura ou escrita ocorre sem autenticação Google com `request.auth.token.email_verified == true`.
+2. **Acesso baseado em e-mail autorizado**: Somente usuários presentes em `/authorizedUsers/{emailDocId}` com `active == true` acessam o painel compartilhado (`admin`, `planner` ou `viewer`), além do administrador inicial protegido (`viniicius.fernandes123@gmail.com`) exclusivamente enquanto seu documento inicial não existir.
+3. **Sem autopromoção ou autoalteração**: Nenhum usuário (nem mesmo um administrador) pode alterar, desativar ou excluir o próprio documento em `/authorizedUsers/{emailDocId}`. Isso impede também a remoção acidental do último administrador ativo.
+4. **Isolamento de dados pessoais (PII)**: E-mails de outros colaboradores em `/authorizedUsers` nunca podem ser listados ou lidos por `planner`, `viewer` ou usuários não cadastrados. Apenas `admin` pode listar a coleção; usuários comuns só leem o próprio documento.
+5. **Visualizador estritamente somente leitura**: Perfis `viewer` podem ler `workspacePlanRows`, `workspaceProducts`, `workspaceSapImports` e `workspaceSapPaImports`, mas toda criação, edição ou exclusão é rejeitada no Firestore.
+6. **Auditoria imutável (append-only)**: `/auditLogs`, `/workspaceSapImports` e `/workspaceSapPaImports` proíbem `update` e `delete`. Na criação, `actorUid` e `actorEmail` devem corresponder estritamente ao token verificado.
 
-1. **Owner Isolation**: Every document lives at `/users/{userId}/planRows/{rowId}` where `userId == request.auth.uid` and `request.auth.token.email_verified == true`. No user can read, list, create, update, or delete another user's plan rows.
-2. **Identity Integrity**: `incoming().ownerId == request.auth.uid` on `create`, and `incoming().ownerId == existing().ownerId` (immutable) on `update`.
-3. **Path Variable Hardening**: Single-document operations (`get`, `create`, `update`, `delete`) validate `isValidId(userId)` and `isValidId(rowId)` matching `^[a-zA-Z0-9_\-]+$` with max length 128.
-4. **Strict Keys & No Shadow Fields**: On `create`, `data.keys().hasAll(...)` and `data.keys().hasOnly(...)` restrict documents to the exact 40 keys (4 metadata + 36 plan columns). On `update`, `affectedKeys().hasOnly(...)` allowlists only mutable plan fields, `rowOrder`, and `updatedAt`.
-5. **Bounded String Sizes**: Every one of the 36 column fields is strictly typed as `string` and bounded by its blueprint `maxLength` (`32`, `64`, `80`, `120`, `160`, `240`, or `2000` characters).
-6. **Temporal Integrity**: `createdAt == request.time` on `create` and immutable on `update`; `updatedAt == request.time` on `create` and `update`.
-7. **Default Deny**: Top-level catch-all rule denies all reads and writes everywhere else (`match /{document=**} { allow read, write: if false; }`).
-8. **Secure List Queries**: `allow list` validates `isVerifiedOwner(userId)` and `resource.data.ownerId == request.auth.uid`.
-
-## 2. The "Dirty Dozen" Payloads
-
-All 12 payloads below MUST be rejected (`PERMISSION_DENIED`):
-
-1. **Unauthenticated read/write**: `{ auth: null }` reading `/users/alice/planRows`.
-2. **Unverified email write**: `{ auth: { uid: 'alice', token: { email_verified: false } } }` creating a row.
-3. **Cross-tenant read**: `bob` reading `/users/alice/planRows/row-1`.
-4. **Cross-tenant list**: `bob` listing `/users/alice/planRows`.
-5. **Owner spoofing on create**: `alice` creating `/users/alice/planRows/row-1` with `{ ownerId: 'bob', ... }`.
-6. **Owner mutation on update**: `alice` updating `ownerId` from `'alice'` to `'bob'`.
-7. **Shadow field injection on create**: `alice` adding `{ isAdmin: true }` or `{ extraField: 'x' }`.
-8. **ID poisoning**: `alice` creating `/users/alice/planRows/bad$id/with..chars` or an ID longer than 128 chars.
-9. **Oversized string (value poisoning)**: `alice` setting `comentariosPi` to 2001 characters or `ordemPi` to 121 characters.
-10. **Invalid type coercion**: `alice` setting `ordemPi: 45123` (number instead of string) or `rowOrder: -1`.
-11. **Client-forged timestamp**: `alice` creating or updating with `createdAt: '2020-01-01T00:00:00Z'` instead of `request.time`.
-12. **Immortal field mutation**: `alice` altering `createdAt` during an `update`.
+## 2. Payloads Adversariais ("Dirty Dozen")
+1. **Unauthenticated read** em `/workspacePlanRows` → `PERMISSION_DENIED`.
+2. **Email spoofing** (`email` = admin, `email_verified: false`) → `PERMISSION_DENIED`.
+3. **Unregistered user** tentando ler `/workspacePlanRows` ou `/authorizedUsers` → `PERMISSION_DENIED`.
+4. **Inactive user** (`active: false`) tentando ler ou gravar `/workspacePlanRows` → `PERMISSION_DENIED`.
+5. **Viewer write** tentando atualizar uma célula em `/workspacePlanRows/{id}` → `PERMISSION_DENIED`.
+6. **Viewer delete** tentando excluir `/workspaceProducts/{id}` → `PERMISSION_DENIED`.
+7. **Planner privilege escalation** tentando criar ou atualizar `/authorizedUsers/{id}` → `PERMISSION_DENIED`.
+8. **Admin self-demotion/self-delete** tentando alterar `role` ou apagar o próprio documento em `/authorizedUsers/{self}` → `PERMISSION_DENIED`.
+9. **Shadow field injection** enviando campo extra `isSuperAdmin: true` em `/authorizedUsers` ou `/workspacePlanRows` → `PERMISSION_DENIED`.
+10. **ID poisoning** usando ID inválido (`../bad id` ou >128 chars) → `PERMISSION_DENIED`.
+11. **Audit log spoofing** gravando `actorEmail` diferente de `request.auth.token.email` ou tentando editar/deletar `/auditLogs/{id}` → `PERMISSION_DENIED`.
+12. **Timestamp tampering** enviando `createdAt`/`updatedAt` diferente de `request.time` → `PERMISSION_DENIED`.

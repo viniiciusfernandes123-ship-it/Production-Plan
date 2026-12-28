@@ -215,16 +215,74 @@ export function validateSapUnit(rawUnit: string): {
 }
 
 /**
- * Converte Qtd.fornecida do SAP em string numérica limpa (sem pontos de milhar),
- * preservando vírgula decimal se houver. Rejeita vazio, texto inválido ou negativos.
+ * Converte Qtd.fornecida do SAP em string de doses inteiras (sem pontos de milhar).
+ * - Quando a célula Excel é numérica (`cellType === 'n'`), utiliza diretamente o valor numérico
+ *   original (`numericValue`), sem depender da string formatada (`cell.w`).
+ * - Quando é texto, interpreta separadores de milhar no padrão brasileiro (ex.: "49.000" -> "49000",
+ *   "49.720" -> "49720", "1.250.000" -> "1250000").
+ * - Formatos ambíguos (ex.: texto "49,000") ou doses fracionadas (ex.: 49.72, "49,5") não são
+ *   convertidos automaticamente e são marcados como `ambiguous_quantity` para revisão.
  */
-export function parseSapQuantity(raw: string): {
+export function parseSapQuantity(
+  raw: string,
+  numericValue?: number,
+  cellType?: 'n' | 's' | 'other',
+): {
   ok: boolean;
   storageValue: string;
   canonicalKey: string;
-  errorCode?: 'empty_quantity' | 'invalid_quantity';
+  errorCode?: 'empty_quantity' | 'invalid_quantity' | 'ambiguous_quantity';
+  needsReview?: boolean;
   message?: string;
 } {
+  // Caminho 1: célula numérica do Excel (usa cell.v original, nunca cell.w)
+  if (cellType === 'n' && numericValue !== undefined) {
+    if (!Number.isFinite(numericValue)) {
+      return {
+        ok: false,
+        storageValue: '',
+        canonicalKey: '',
+        errorCode: 'invalid_quantity',
+        message: `Quantidade inválida ("${String(raw ?? '')}").`,
+      };
+    }
+    if (numericValue < 0) {
+      return {
+        ok: false,
+        storageValue: '',
+        canonicalKey: '',
+        errorCode: 'invalid_quantity',
+        message: `Quantidade negativa não permitida ("${String(numericValue)}").`,
+      };
+    }
+    if (!Number.isInteger(numericValue)) {
+      return {
+        ok: false,
+        storageValue: '',
+        canonicalKey: '',
+        errorCode: 'ambiguous_quantity',
+        needsReview: true,
+        message: `Quantidade não inteira (${String(numericValue).replace('.', ',')}). Confira se representa doses inteiras ou separador de milhar antes de atualizar.`,
+      };
+    }
+    if (!Number.isSafeInteger(numericValue)) {
+      return {
+        ok: false,
+        storageValue: '',
+        canonicalKey: '',
+        errorCode: 'invalid_quantity',
+        message: 'Quantidade excede o limite numérico seguro.',
+      };
+    }
+    const intStr = Math.trunc(numericValue).toFixed(0);
+    return {
+      ok: true,
+      storageValue: intStr,
+      canonicalKey: intStr,
+    };
+  }
+
+  // Caminho 2: célula textual / string
   const cleaned = String(raw ?? '')
     .replace(/[\u00A0\t\r\n]+/g, ' ')
     .trim();
@@ -272,83 +330,98 @@ export function parseSapQuantity(raw: string): {
     };
   }
 
-  const hasDot = unsigned.includes('.');
-  const hasComma = unsigned.includes(',');
+  const makeAmbiguous = (detail?: string) => ({
+    ok: false,
+    storageValue: '',
+    canonicalKey: '',
+    errorCode: 'ambiguous_quantity' as const,
+    needsReview: true,
+    message:
+      detail ??
+      `Formato numérico ambíguo ("${cleaned}"). Confira se representa separador de milhar ou decimal antes de atualizar.`,
+  });
 
-  let canonicalDot = unsigned;
-  if (hasDot && hasComma) {
-    if (unsigned.lastIndexOf(',') > unsigned.lastIndexOf('.')) {
-      canonicalDot = unsigned.replace(/\./g, '').replace(',', '.');
-    } else {
-      canonicalDot = unsigned.replace(/,/g, '');
+  const makeIntegerOk = (digits: string) => {
+    const cleanInt = digits.replace(/^0+(?=\d)/, '') || '0';
+    const storageValue = stripThousandSeparatorsForStorage(cleanInt);
+    if (storageValue.length > 64) {
+      return {
+        ok: false,
+        storageValue: '',
+        canonicalKey: '',
+        errorCode: 'invalid_quantity' as const,
+        message: 'Quantidade excede o tamanho máximo permitido.',
+      };
     }
-  } else if (hasComma) {
-    const parts = unsigned.split(',');
-    if (parts.length > 2) {
-      if (parts.slice(1).every((p) => p.length === 3)) {
-        canonicalDot = unsigned.replace(/,/g, '');
-      } else {
-        return {
-          ok: false,
-          storageValue: '',
-          canonicalKey: '',
-          errorCode: 'invalid_quantity',
-          message: `Quantidade inválida ("${cleaned}").`,
-        };
+    return {
+      ok: true,
+      storageValue,
+      canonicalKey: storageValue,
+    };
+  };
+
+  // 1. Inteiro puro sem separadores: "850", "49000", "1250000"
+  if (/^\d+$/.test(unsigned)) {
+    return makeIntegerOk(unsigned);
+  }
+
+  // 2. Milhar pt-BR com ponto(s): "49.000", "49.720", "105.000", "1.250.000", "12.500"
+  if (/^[1-9]\d{0,2}(\.\d{3})+$/.test(unsigned)) {
+    return makeIntegerOk(unsigned.replace(/\./g, ''));
+  }
+
+  // 3. Milhar pt-BR + parte decimal com zeros: "49.000,000", "1.250.000,00"
+  if (/^[1-9]\d{0,2}(\.\d{3})+,0+$/.test(unsigned)) {
+    return makeIntegerOk(unsigned.split(',')[0].replace(/\./g, ''));
+  }
+
+  // 4. Milhar EN inequívoco (2+ grupos de milhar com vírgula ou vírgula + decimal .0+):
+  //    ex.: "1,250,000", "49,000.00", "1,250,000.000"
+  if (/^[1-9]\d{0,2}(,\d{3}){2,}(\.0+)?$/.test(unsigned) || /^[1-9]\d{0,2}(,\d{3})+\.0+$/.test(unsigned)) {
+    return makeIntegerOk(unsigned.split('.')[0].replace(/,/g, ''));
+  }
+
+  // 5. Texto com vírgula única e exatamente 3 dígitos (ex.: "49,000", "49,720", "12,500"):
+  //    ambíguo entre milhar EN (49000) e decimal pt-BR (49) -> exige revisão manual!
+  if (/^[1-9]\d{0,2},\d{3}$/.test(unsigned)) {
+    return makeAmbiguous(
+      `Formato numérico ambíguo ("${cleaned}"). Pode representar milhar no padrão inglês ou decimal no padrão brasileiro; atualização automática bloqueada para revisão.`,
+    );
+  }
+
+  // 6. Decimal com parte fracionária zerada e sem ambiguidade de milhar:
+  //    ex.: "49000,00", "49,00", "49,0", "49000.00", "49000.0", "0,00", "0.00"
+  if (/^\d+,0+$/.test(unsigned)) {
+    return makeIntegerOk(unsigned.split(',')[0]);
+  }
+  if (/^\d+\.0+$/.test(unsigned)) {
+    const [intPart, fracPart] = unsigned.split('.');
+    if (!(fracPart.length === 3 && /^[1-9]\d{0,2}$/.test(intPart))) {
+      // Se fosse "0.000" com 3 zeros, é ambíguo; "0.0" / "0.00" / "49000.00" é inteiro exato
+      if (intPart === '0' && fracPart.length === 3) {
+        return makeAmbiguous();
       }
-    } else {
-      canonicalDot = unsigned.replace(',', '.');
-    }
-  } else if (hasDot) {
-    const parts = unsigned.split('.');
-    if (parts.length > 2) {
-      if (parts.slice(1).every((p) => p.length === 3)) {
-        canonicalDot = unsigned.replace(/\./g, '');
-      } else {
-        return {
-          ok: false,
-          storageValue: '',
-          canonicalKey: '',
-          errorCode: 'invalid_quantity',
-          message: `Quantidade inválida ("${cleaned}").`,
-        };
-      }
-    } else if (parts[1].length === 3 && parts[0].length >= 1 && !unsigned.startsWith('0.')) {
-      canonicalDot = unsigned.replace(/\./g, '');
+      return makeIntegerOk(intPart);
     }
   }
 
-  if (!/^\d+(\.\d+)?$/.test(canonicalDot)) {
-    return {
-      ok: false,
-      storageValue: '',
-      canonicalKey: '',
-      errorCode: 'invalid_quantity',
-      message: `Quantidade inválida ("${cleaned}").`,
-    };
-  }
-
-  const [rawInt, rawFrac = ''] = canonicalDot.split('.');
-  const cleanInt = rawInt.replace(/^0+(?=\d)/, '') || '0';
-  const cleanFrac = rawFrac.replace(/0+$/, '');
-  const canonicalKey = cleanFrac ? `${cleanInt}.${cleanFrac}` : cleanInt;
-  const rawStorage = cleanFrac ? `${cleanInt},${cleanFrac}` : cleanInt;
-  const storageValue = stripThousandSeparatorsForStorage(rawStorage);
-
-  if (storageValue.length > 64) {
-    return {
-      ok: false,
-      storageValue: '',
-      canonicalKey: '',
-      errorCode: 'invalid_quantity',
-      message: 'Quantidade excede o tamanho máximo permitido.',
-    };
+  // 7. Parte decimal não-zero (ex.: "49.000,5", "49,5", "50,027.50", "12,34") ou ponto ambíguo (ex.: "1234.567", "0.500")
+  if (
+    /^\d+[.,]\d+$/.test(unsigned) ||
+    /^[1-9]\d{0,2}(\.\d{3})+,\d+$/.test(unsigned) ||
+    /^[1-9]\d{0,2}(,\d{3})+\.\d+$/.test(unsigned)
+  ) {
+    return makeAmbiguous(
+      `Quantidade não inteira ou formato ambíguo ("${cleaned}"). Doses realizadas devem ser números inteiros; confira o valor no SAP antes de atualizar.`,
+    );
   }
 
   return {
-    ok: true,
-    storageValue,
-    canonicalKey,
+    ok: false,
+    storageValue: '',
+    canonicalKey: '',
+    errorCode: 'invalid_quantity',
+    message: `Quantidade inválida ("${cleaned}").`,
   };
 }
 
@@ -357,8 +430,8 @@ function buildDuplicateSignature(row: SapRawRow): string {
   const material = normalizeSapCode(row.material);
   const produto = normalizeSapProductText(row.textoBreve);
   const unit = validateSapUnit(row.unidadeMedida).normalizedUnit || normalizeSapCode(row.unidadeMedida).toUpperCase();
-  const qty = parseSapQuantity(row.qtdFornecida);
-  const qtySig = qty.ok ? `OK:${qty.canonicalKey}` : `ERR:${row.qtdFornecida.trim()}`;
+  const qty = parseSapQuantity(row.qtdFornecida, row.qtdFornecidaNumeric, row.qtdFornecidaCellType);
+  const qtySig = qty.ok ? `OK:${qty.canonicalKey}` : `ERR:${qty.errorCode ?? 'inv'}:${row.qtdFornecida.trim()}`;
   return `${ordem}||${material}||${produto}||${unit}||${qtySig}`;
 }
 
@@ -440,7 +513,7 @@ export function buildSapImportPreview(
     const qtdRaw = sr.qtdFornecida ?? '';
 
     const unitResult = validateSapUnit(unidadeMedida);
-    const qtyResult = parseSapQuantity(qtdRaw);
+    const qtyResult = parseSapQuantity(qtdRaw, sr.qtdFornecidaNumeric, sr.qtdFornecidaCellType);
 
     const makeItem = (
       partial: Omit<
@@ -452,7 +525,14 @@ export function buildSapImportPreview(
         | 'qtdFornecidaRaw'
         | 'unidadeMedida'
         | 'normalizedQuantity'
-      >,
+        | 'currentStatusPi'
+        | 'newStatusPi'
+        | 'shouldUpdateStatusPi'
+      > & {
+        currentStatusPi?: string;
+        newStatusPi?: string;
+        shouldUpdateStatusPi?: boolean;
+      },
     ): SapPreviewItem => ({
       sourceRowNumber: sr.sourceRowNumber,
       ordem,
@@ -461,6 +541,9 @@ export function buildSapImportPreview(
       qtdFornecidaRaw: qtdRaw,
       unidadeMedida,
       normalizedQuantity: qtyResult.ok ? qtyResult.storageValue : '',
+      currentStatusPi: partial.currentStatusPi ?? '',
+      newStatusPi: partial.newStatusPi ?? '',
+      shouldUpdateStatusPi: partial.shouldUpdateStatusPi ?? false,
       ...partial,
     });
 
@@ -809,7 +892,12 @@ export function buildSapImportPreview(
 
     if (!qtyResult.ok) {
       inconsistencyCount++;
-      divergenceCount++;
+      const isAmbiguous = qtyResult.errorCode === 'ambiguous_quantity';
+      if (isAmbiguous) {
+        reviewCount++;
+      } else {
+        divergenceCount++;
+      }
       items.push(
         makeItem({
           appOrdemPi: matchedRow.ordemPi,
@@ -821,8 +909,8 @@ export function buildSapImportPreview(
           currentVolume,
           newVolume: '',
           status: 'inconsistency',
-          validationResult: 'DIVERGÊNCIA',
-          tone: 'red',
+          validationResult: isAmbiguous ? 'REVISÃO NECESSÁRIA' : 'DIVERGÊNCIA',
+          tone: isAmbiguous ? 'yellow' : 'red',
           checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
           inconsistencyCode: (qtyResult.errorCode ?? 'invalid_quantity') as SapInconsistencyCode,
           statusMessage: qtyResult.message ?? 'Quantidade inválida.',
@@ -831,7 +919,19 @@ export function buildSapImportPreview(
       continue;
     }
 
-    if (valuesAreEqualForIdempotency(currentVolume, qtyResult.storageValue)) {
+    const currentStatusPi = (matchedRow.statusPi ?? '').trim();
+    const isPositiveQty = (() => {
+      const cleaned = qtyResult.storageValue.trim();
+      if (!cleaned) return false;
+      if (/^\d+$/.test(cleaned)) return BigInt(cleaned) > 0n;
+      const num = Number(cleaned.replace(',', '.'));
+      return Number.isFinite(num) && num > 0;
+    })();
+    const shouldUpdateStatusPi = isPositiveQty && currentStatusPi !== 'Análise CQ';
+    const nextStatusPi = shouldUpdateStatusPi ? 'Análise CQ' : currentStatusPi;
+    const volumeChanged = !valuesAreEqualForIdempotency(currentVolume, qtyResult.storageValue);
+
+    if (!volumeChanged && !shouldUpdateStatusPi) {
       unchangedCount++;
       reviewCount++;
       items.push(
@@ -844,17 +944,35 @@ export function buildSapImportPreview(
           matchedRowId: matchedRow.id,
           currentVolume,
           newVolume: qtyResult.storageValue,
+          currentStatusPi,
+          newStatusPi: currentStatusPi,
+          shouldUpdateStatusPi: false,
           status: 'unchanged',
           validationResult: 'REVISÃO NECESSÁRIA',
           tone: 'yellow',
           checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
-          statusMessage: 'As 3 verificações passaram, mas o volume já está igual na base (sem alteração).',
+          statusMessage: isPositiveQty
+            ? 'As 3 verificações passaram; o volume e o Status PI ("Análise CQ") já correspondem à base.'
+            : 'As 3 verificações passaram; o volume já está igual na base (quantidade zero mantém o Status PI existente).',
         }),
       );
       continue;
     }
 
     readyToUpdate++;
+    const statusMessage =
+      !volumeChanged && shouldUpdateStatusPi
+        ? 'Volume já está igual na base. Confirme para atualizar Status PI para "Análise CQ".'
+        : shouldUpdateStatusPi
+          ? productCheck.viaAlias
+            ? 'Ordem, SKU e produto aprovados (descrição SAP reconhecida). Status PI → "Análise CQ".'
+            : 'Ordem, SKU e produto aprovados. Status PI → "Análise CQ".'
+          : !isPositiveQty
+            ? 'Ordem, SKU e produto aprovados (quantidade zero — Status PI existente preservado).'
+            : productCheck.viaAlias
+              ? 'Ordem, SKU e produto aprovados (descrição SAP reconhecida via cadastro).'
+              : 'Ordem, SKU e produto aprovados.';
+
     items.push(
       makeItem({
         appOrdemPi: matchedRow.ordemPi,
@@ -865,18 +983,24 @@ export function buildSapImportPreview(
         matchedRowId: matchedRow.id,
         currentVolume,
         newVolume: qtyResult.storageValue,
+        currentStatusPi,
+        newStatusPi: nextStatusPi,
+        shouldUpdateStatusPi,
         status: 'ready_to_update',
         validationResult: 'APROVADO',
         tone: 'green',
         checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
-        statusMessage: productCheck.viaAlias
-          ? 'Ordem, SKU e produto aprovados (descrição SAP reconhecida via cadastro).'
-          : 'Ordem, SKU e produto aprovados.',
+        statusMessage,
       }),
     );
   }
 
-  const inconsistencies = items.filter((it) => it.tone === 'red' || it.validationResult === 'ORDEM MISTA');
+  const inconsistencies = items.filter(
+    (it) =>
+      it.tone === 'red' ||
+      it.validationResult === 'ORDEM MISTA' ||
+      it.inconsistencyCode === 'ambiguous_quantity',
+  );
   const reviewItems = items.filter((it) => it.tone === 'yellow');
 
   return {
@@ -900,7 +1024,7 @@ export function buildSapImportPreview(
 
 /**
  * Gera operações atômicas exclusivamente para os registros APROVADOS, alterando
- * somente a coluna `volumeRealizadoPiDoses`.
+ * `volumeRealizadoPiDoses` e, quando o volume for válido e > 0, `statusPi` para "Análise CQ".
  */
 export function buildSapUpdateOperations(
   preview: SapImportPreview,
@@ -914,9 +1038,13 @@ export function buildSapUpdateOperations(
     }
     const existing = rowMap.get(item.matchedRowId);
     if (!existing) continue;
+    const prevStatusPi = existing.statusPi ?? '';
+    const nextStatusPi = item.shouldUpdateStatusPi ? item.newStatusPi : prevStatusPi;
     ops.push({
       rowId: existing.id,
       newVolumeRealizadoPiDoses: item.newVolume,
+      shouldUpdateStatusPi: item.shouldUpdateStatusPi,
+      newStatusPi: nextStatusPi,
       change: {
         rowId: existing.id,
         ordemPi: existing.ordemPi,
@@ -924,6 +1052,8 @@ export function buildSapUpdateOperations(
         produto: existing.produto,
         previousValue: existing.volumeRealizadoPiDoses ?? '',
         newValue: item.newVolume,
+        previousStatusPi: prevStatusPi,
+        newStatusPi: nextStatusPi,
       },
     });
   }
@@ -931,8 +1061,8 @@ export function buildSapUpdateOperations(
 }
 
 /**
- * Aplica exclusivamente `volumeRealizadoPiDoses` nas linhas correspondentes,
- * preservando intactos os demais 35 campos e os IDs originais.
+ * Aplica `volumeRealizadoPiDoses` e (quando `shouldUpdateStatusPi` for verdadeiro)
+ * `statusPi` nas linhas correspondentes, preservando intactos os demais campos e IDs originais.
  */
 export function applySapVolumeUpdatesToRows(
   rows: PlanRow[],
@@ -940,13 +1070,14 @@ export function applySapVolumeUpdatesToRows(
   nowMs = Date.now(),
 ): PlanRow[] {
   if (ops.length === 0) return rows;
-  const updateMap = new Map(ops.map((op) => [op.rowId, op.newVolumeRealizadoPiDoses]));
+  const updateMap = new Map(ops.map((op) => [op.rowId, op]));
   return rows.map((row) => {
-    const nextVol = updateMap.get(row.id);
-    if (nextVol === undefined) return row;
+    const op = updateMap.get(row.id);
+    if (!op) return row;
     return {
       ...row,
-      volumeRealizadoPiDoses: nextVol,
+      volumeRealizadoPiDoses: op.newVolumeRealizadoPiDoses,
+      ...(op.shouldUpdateStatusPi ? { statusPi: op.newStatusPi } : {}),
       updatedAtMs: nowMs,
     };
   });
@@ -989,6 +1120,8 @@ export function buildSapImportHistoryRecord(params: {
       produto: op.change.produto.slice(0, 240),
       previousValue: op.change.previousValue.slice(0, 64),
       newValue: op.change.newValue.slice(0, 64),
+      previousStatusPi: (op.change.previousStatusPi ?? '').slice(0, 64),
+      newStatusPi: (op.change.newStatusPi ?? '').slice(0, 64),
     })),
   };
 }

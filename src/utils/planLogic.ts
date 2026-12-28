@@ -1483,6 +1483,40 @@ export function computeCellUpdatePatch(
     }
   }
 
+  // Regras automáticas de status ao editar diretamente os volumes realizados
+  const parsePositiveNumber = (raw: string | undefined): boolean => {
+    if (!raw) return false;
+    const s = raw.trim();
+    if (!s) return false;
+    // Remove separador de milhar pt-BR (ex.: "49.000" -> "49000")
+    const normalized = /^\d{1,3}(\.\d{3})+(,\d+)?$/.test(s)
+      ? s.replace(/\./g, '').replace(',', '.')
+      : s.replace(',', '.');
+    const n = Number(normalized);
+    return Number.isFinite(n) && n > 0;
+  };
+
+  if (key === 'volumeRealizadoPiDoses') {
+    const nextVolPi = patch.volumeRealizadoPiDoses ?? cleaned;
+    if (parsePositiveNumber(nextVolPi) && (row.statusPi ?? '').trim() !== 'Análise CQ') {
+      patch.statusPi = 'Análise CQ';
+    }
+  }
+
+  if (key === 'volumePaDoses' || key === 'volumePaSh' || key === 'volumePaL') {
+    const effDoses = key === 'volumePaDoses' ? cleaned : patch.volumePaDoses ?? row.volumePaDoses;
+    const effSh = key === 'volumePaSh' ? cleaned : patch.volumePaSh ?? row.volumePaSh;
+    const effL = key === 'volumePaL' ? cleaned : patch.volumePaL ?? row.volumePaL;
+    if (
+      parsePositiveNumber(effDoses) &&
+      parsePositiveNumber(effSh) &&
+      parsePositiveNumber(effL) &&
+      (row.statusPa ?? '').trim() !== 'Finalizado'
+    ) {
+      patch.statusPa = 'Finalizado';
+    }
+  }
+
   return patch;
 }
 

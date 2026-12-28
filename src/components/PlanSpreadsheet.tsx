@@ -33,10 +33,21 @@ import {
   formatRowsToTsv,
   getPiBatchGroupKey,
   isNonStandardStatus,
-  mapMatrixToIncomingRows,
   normalizeCellString,
-  parseDelimitedMatrix,
 } from '../utils/planLogic';
+import {
+  buildBulkPastePlan,
+  buildClearSelectionPatches,
+  cellCoordKey,
+  countUniqueSelectedCells,
+  getSelectionEdges,
+  parseClipboardTsv,
+  serializeSelectionToTsv,
+  type BatchRowPatch,
+  type CellCoord,
+  type InvalidPasteCell,
+  type SelectionRange,
+} from '../utils/spreadsheetGridLogic';
 import { ColumnFilterPopover } from './ColumnFilterPopover';
 
 interface ActiveCell {
@@ -60,21 +71,71 @@ interface PlanSpreadsheetProps {
   onToggleRowSelection: (rowId: string) => void;
   onToggleSelectAllVisible: () => void;
   onUpdateCell: (rowId: string, key: PlanFieldKey, value: string) => void;
+  onApplyBatchPatches: (patches: BatchRowPatch[], label: string) => void;
+  onUndo: () => void;
   onPasteMatrixAtCell: (startRowIndex: number, startColIndex: number, rows: Partial<PlanRowFields>[]) => void;
   onDuplicateRow: (rowId: string) => void;
   onCreateMixedOrder: (rowId: string) => void;
   onDeleteRow: (rowId: string) => void;
   onNotify: (msg: string) => void;
+  onValidationError: (msg: string) => void;
   onAddEmptyRow: () => void;
   onOpenImport: () => void;
   onLoadDemoRows: () => void;
+  readOnly?: boolean;
 }
 
+interface PlanHeaderGroupDef {
+  id: PlanColumnDef['tone'];
+  label: string;
+  colSpan: number;
+  startIndex: number;
+  endIndex: number;
+  className: string;
+}
+
+const PLAN_COLUMN_GROUPS: PlanHeaderGroupDef[] = [
+  {
+    id: 'pi',
+    label: 'Planejamento e Execução de PI',
+    colSpan: 14,
+    startIndex: 1,
+    endIndex: 14,
+    className: 'bg-[#DBEAFE] text-[#0d2137] border-r-2 border-r-slate-300',
+  },
+  {
+    id: 'pa',
+    label: 'Planejamento e Execução de PA',
+    colSpan: 14,
+    startIndex: 15,
+    endIndex: 28,
+    className: 'bg-[#DCFCE7] text-[#14532D] border-r-2 border-r-slate-300',
+  },
+  {
+    id: 'loss_pi',
+    label: 'Impactos e Desvios de PI',
+    colSpan: 4,
+    startIndex: 29,
+    endIndex: 32,
+    className: 'bg-[#FFEDD5] text-[#7C2D12] border-r-2 border-r-slate-300',
+  },
+  {
+    id: 'loss_pa',
+    label: 'Impactos e Desvios de PA',
+    colSpan: 4,
+    startIndex: 33,
+    endIndex: 36,
+    className: 'bg-[#FEE2E2] text-[#7F1D1D]',
+  },
+];
+
+const GROUP_END_INDICES = new Set(PLAN_COLUMN_GROUPS.slice(0, -1).map((g) => g.endIndex));
+
 const HEADER_TONE_CLASSES: Record<PlanColumnDef['tone'], string> = {
-  pi: 'bg-slate-100 border-t-2 border-t-blue-700/70',
-  pa: 'bg-slate-100 border-t-2 border-t-slate-500/70',
-  loss_pi: 'bg-amber-50/80 border-t-2 border-t-amber-600/70',
-  loss_pa: 'bg-rose-50/75 border-t-2 border-t-rose-600/70',
+  pi: 'bg-slate-50',
+  pa: 'bg-slate-50',
+  loss_pi: 'bg-slate-50',
+  loss_pa: 'bg-slate-50',
 };
 
 function getStatusCellStyle(key: PlanFieldKey, raw: string): string {
@@ -141,19 +202,25 @@ export function PlanSpreadsheet({
   onToggleRowSelection,
   onToggleSelectAllVisible,
   onUpdateCell,
-  onPasteMatrixAtCell,
+  onApplyBatchPatches,
+  onUndo,
   onDuplicateRow,
   onCreateMixedOrder,
   onDeleteRow,
   onNotify,
+  onValidationError,
   onAddEmptyRow,
   onOpenImport,
   onLoadDemoRows,
+  readOnly = false,
 }: PlanSpreadsheetProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const editorInputRef = useRef<HTMLInputElement>(null);
   const editorSelectRef = useRef<HTMLSelectElement>(null);
   const [activeCell, setActiveCell] = useState<ActiveCell | null>(null);
+  const [anchorCoord, setAnchorCoord] = useState<CellCoord | null>(null);
+  const [selectionRanges, setSelectionRanges] = useState<SelectionRange[]>([]);
+  const [invalidCells, setInvalidCells] = useState<Map<string, InvalidPasteCell>>(() => new Map());
   const [editing, setEditing] = useState(false);
   const [manualProductMode, setManualProductMode] = useState(false);
   const [manualSkuPaMode, setManualSkuPaMode] = useState(false);
@@ -162,6 +229,9 @@ export function PlanSpreadsheet({
     col: PlanColumnDef;
     rect: DOMRect;
   } | null>(null);
+  const isDraggingRef = useRef(false);
+  const dragBaseRangesRef = useRef<SelectionRange[]>([]);
+  const dragStartRef = useRef<CellCoord | null>(null);
   const resizeStateRef = useRef<{
     key: PlanFieldKey;
     startX: number;
@@ -180,6 +250,57 @@ export function PlanSpreadsheet({
   );
   const activeCol = activeCell ? PLAN_COLUMNS[activeCell.colIndex] : null;
   const activeCellValue = activeRow && activeCol ? activeRow[activeCol.key] ?? '' : '';
+  const activeRowIndex = activeCell ? visibleRowIndexMap.get(activeCell.rowId) ?? -1 : -1;
+
+  const effectiveRanges = useMemo<SelectionRange[]>(() => {
+    if (selectionRanges.length > 0) return selectionRanges;
+    if (activeCell && activeRowIndex >= 0) {
+      const coord: CellCoord = { rowIndex: activeRowIndex, colIndex: activeCell.colIndex };
+      return [{ start: coord, end: coord }];
+    }
+    return [];
+  }, [selectionRanges, activeCell, activeRowIndex]);
+
+  const selectedCellCount = useMemo(
+    () => countUniqueSelectedCells(effectiveRanges, visibleRows.length, PLAN_COLUMNS.length),
+    [effectiveRanges, visibleRows.length],
+  );
+
+  // Stop drag selection reliably on pointer/mouse release anywhere in the window
+  useEffect(() => {
+    const handleMouseUp = () => {
+      if (isDraggingRef.current) {
+        isDraggingRef.current = false;
+        dragStartRef.current = null;
+      }
+    };
+    window.addEventListener('mouseup', handleMouseUp);
+    return () => window.removeEventListener('mouseup', handleMouseUp);
+  }, []);
+
+  // Immediately leave inline edit mode if the session is downgraded to read-only
+  useEffect(() => {
+    if (readOnly && editing) {
+      setEditing(false);
+    }
+  }, [readOnly, editing]);
+
+  // Clear invalid cell highlight when row set shrinks/changes filters
+  useEffect(() => {
+    setInvalidCells((prev) => {
+      if (prev.size === 0) return prev;
+      const validIds = new Set(visibleRows.map((r) => r.id));
+      let changed = false;
+      const next = new Map(prev);
+      for (const [k, v] of next.entries()) {
+        if (!validIds.has(v.rowId)) {
+          next.delete(k);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [visibleRows]);
 
   const allVisibleSelected =
     visibleRows.length > 0 && visibleRows.every((r) => selectedRowIds.has(r.id));
@@ -188,9 +309,9 @@ export function PlanSpreadsheet({
 
   const totalTableWidth = useMemo(() => {
     const colsWidth = PLAN_COLUMNS.reduce((sum, c) => sum + (columnWidths[c.key] ?? c.defaultWidth), 0);
-    // checkbox (36) + row index (44) + actions (86)
-    return 36 + 44 + 86 + colsWidth;
-  }, [columnWidths]);
+    // checkbox (36) + row index (44) + actions (86 when editable)
+    return 36 + 44 + (readOnly ? 0 : 86) + colsWidth;
+  }, [columnWidths, readOnly]);
 
   // Focus inline editor when entering edit mode
   useEffect(() => {
@@ -212,26 +333,62 @@ export function PlanSpreadsheet({
   // Commit draft helper
   const commitEdit = useCallback(
     (rowId: string, key: PlanFieldKey, value: string) => {
+      if (readOnly) return;
       const targetRow = visibleRows.find((r) => r.id === rowId);
       if (!targetRow) return;
       const cleaned = normalizeCellString(value, key);
       if ((targetRow[key] ?? '') !== cleaned) {
         onUpdateCell(rowId, key, cleaned);
       }
+      if (invalidCells.size > 0) {
+        setInvalidCells(new Map());
+      }
     },
-    [visibleRows, onUpdateCell],
+    [readOnly, visibleRows, onUpdateCell, invalidCells.size],
   );
 
-  // Move focus helper
+  // Move focus helper (supports wrapping on Tab and range extension on Shift+Arrow)
   const moveActiveCell = useCallback(
-    (dRow: number, dCol: number) => {
+    (dRow: number, dCol: number, options?: { extend?: boolean; wrapHorizontal?: boolean }) => {
       if (!activeCell || visibleRows.length === 0) return;
       const curRowIdx = visibleRowIndexMap.get(activeCell.rowId) ?? 0;
-      const nextRowIdx = Math.max(0, Math.min(visibleRows.length - 1, curRowIdx + dRow));
-      const nextColIdx = Math.max(0, Math.min(PLAN_COLUMNS.length - 1, activeCell.colIndex + dCol));
+      let nextRowIdx = curRowIdx + dRow;
+      let nextColIdx = activeCell.colIndex + dCol;
+
+      if (options?.wrapHorizontal) {
+        if (nextColIdx >= PLAN_COLUMNS.length) {
+          if (nextRowIdx < visibleRows.length - 1) {
+            nextColIdx = 0;
+            nextRowIdx += 1;
+          } else {
+            nextColIdx = PLAN_COLUMNS.length - 1;
+          }
+        } else if (nextColIdx < 0) {
+          if (nextRowIdx > 0) {
+            nextColIdx = PLAN_COLUMNS.length - 1;
+            nextRowIdx -= 1;
+          } else {
+            nextColIdx = 0;
+          }
+        }
+      }
+
+      nextRowIdx = Math.max(0, Math.min(visibleRows.length - 1, nextRowIdx));
+      nextColIdx = Math.max(0, Math.min(PLAN_COLUMNS.length - 1, nextColIdx));
       const nextRow = visibleRows[nextRowIdx];
+      const nextCoord: CellCoord = { rowIndex: nextRowIdx, colIndex: nextColIdx };
+
       setActiveCell({ rowId: nextRow.id, colIndex: nextColIdx });
       setEditing(false);
+
+      if (options?.extend) {
+        const base = anchorCoord ?? { rowIndex: curRowIdx, colIndex: activeCell.colIndex };
+        if (!anchorCoord) setAnchorCoord(base);
+        setSelectionRanges([{ start: base, end: nextCoord }]);
+      } else {
+        setAnchorCoord(nextCoord);
+        setSelectionRanges([{ start: nextCoord, end: nextCoord }]);
+      }
 
       // Ensure cell scrolls into view cleanly
       requestAnimationFrame(() => {
@@ -241,23 +398,28 @@ export function PlanSpreadsheet({
         el?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
       });
     },
-    [activeCell, visibleRows, visibleRowIndexMap],
+    [activeCell, anchorCoord, visibleRows, visibleRowIndexMap],
   );
 
   // Start editing a specific cell
   const startEditing = useCallback(
     (rowId: string, colIndex: number, initialOverride?: string) => {
+      if (readOnly) return;
       const row = visibleRows.find((r) => r.id === rowId);
       const col = PLAN_COLUMNS[colIndex];
       if (!row || !col) return;
+      const rIdx = visibleRowIndexMap.get(rowId) ?? 0;
+      const coord: CellCoord = { rowIndex: rIdx, colIndex };
       setActiveCell({ rowId, colIndex });
+      setAnchorCoord(coord);
+      setSelectionRanges([{ start: coord, end: coord }]);
       setDraftValue(initialOverride !== undefined ? initialOverride : row[col.key] ?? '');
       // If user started typing directly into Produto or SKU PA, open manual text mode; otherwise open dropdown
       setManualProductMode(col.key === 'produto' && initialOverride !== undefined);
       setManualSkuPaMode(col.key === 'skuPa' && initialOverride !== undefined);
       setEditing(true);
     },
-    [visibleRows],
+    [readOnly, visibleRows, visibleRowIndexMap],
   );
 
   // Column resize pointer handlers
@@ -293,52 +455,128 @@ export function PlanSpreadsheet({
     document.body.style.cursor = 'col-resize';
   };
 
-  // Global grid keyboard shortcuts (navigation, copy, paste)
+  // Global grid keyboard shortcuts (navigation, selection, copy, cut, undo, clear)
   const handleGridKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     const target = e.target as HTMLElement;
     const isInput =
       target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT';
 
     // Let active inline editor or formula bar handle typing
-    if (isInput || editing || !activeCell || !activeRow || !activeCol) return;
+    if (isInput || editing) return;
 
-    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'c') {
+    const mod = e.ctrlKey || e.metaKey;
+    const keyLower = e.key.toLowerCase();
+
+    // Ctrl+Z: Atomic Undo (works even if active cell was cleared)
+    if (mod && keyLower === 'z' && !e.shiftKey) {
+      if (readOnly) return;
       e.preventDefault();
-      if (selectedRowIds.size > 0) {
+      setInvalidCells(new Map());
+      onUndo();
+      return;
+    }
+
+    if (!activeCell || !activeRow || !activeCol) return;
+
+    // Ctrl+C: Copy selected cell range (or checked rows if no cell range > 1)
+    if (mod && keyLower === 'c') {
+      e.preventDefault();
+      if (selectedCellCount > 1) {
+        const res = serializeSelectionToTsv(visibleRows, effectiveRanges, PLAN_COLUMNS);
+        void navigator.clipboard?.writeText(res.tsv);
+        onNotify(
+          `${res.cellCount} célula(s) copiada(s) (${res.rowCount}×${res.colCount}) no formato Excel.`,
+        );
+      } else if (selectedRowIds.size > 0) {
         const chosen = visibleRows.filter((r) => selectedRowIds.has(r.id));
         const tsv = formatRowsToTsv(chosen, false);
         void navigator.clipboard?.writeText(tsv);
         onNotify(`${chosen.length} linha(s) copiada(s) para a área de transferência.`);
       } else {
-        const val = activeRow[activeCol.key] ?? '';
-        void navigator.clipboard?.writeText(val);
+        const res = serializeSelectionToTsv(visibleRows, effectiveRanges, PLAN_COLUMNS);
+        void navigator.clipboard?.writeText(res.tsv);
         onNotify(`Célula "${activeCol.label}" copiada.`);
       }
       return;
     }
 
+    // Ctrl+X: Cut selected cells (copy + clear undoably)
+    if (mod && keyLower === 'x') {
+      if (readOnly) return;
+      e.preventDefault();
+      const res = serializeSelectionToTsv(visibleRows, effectiveRanges, PLAN_COLUMNS);
+      void navigator.clipboard?.writeText(res.tsv);
+      const { patches, clearedCells } = buildClearSelectionPatches(
+        visibleRows,
+        effectiveRanges,
+        PLAN_COLUMNS,
+      );
+      if (patches.length > 0) {
+        onApplyBatchPatches(patches, 'recorte de células');
+      }
+      setInvalidCells(new Map());
+      onNotify(
+        clearedCells > 0
+          ? `${res.cellCount} célula(s) recortada(s) (${clearedCells} limpa(s)). Use Ctrl+Z para desfazer.`
+          : `${res.cellCount} célula(s) copiada(s).`,
+      );
+      return;
+    }
+
     if (e.key === 'ArrowDown') {
       e.preventDefault();
-      moveActiveCell(1, 0);
+      moveActiveCell(1, 0, { extend: e.shiftKey });
     } else if (e.key === 'ArrowUp') {
       e.preventDefault();
-      moveActiveCell(-1, 0);
-    } else if (e.key === 'ArrowRight' || (e.key === 'Tab' && !e.shiftKey)) {
+      moveActiveCell(-1, 0, { extend: e.shiftKey });
+    } else if (e.key === 'ArrowRight') {
       e.preventDefault();
-      moveActiveCell(0, 1);
-    } else if (e.key === 'ArrowLeft' || (e.key === 'Tab' && e.shiftKey)) {
+      moveActiveCell(0, 1, { extend: e.shiftKey });
+    } else if (e.key === 'ArrowLeft') {
       e.preventDefault();
-      moveActiveCell(0, -1);
-    } else if (e.key === 'Enter' || e.key === 'F2') {
+      moveActiveCell(0, -1, { extend: e.shiftKey });
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      moveActiveCell(0, e.shiftKey ? -1 : 1, { wrapHorizontal: true });
+    } else if (e.key === 'Enter') {
+      // Enter avança para a célula abaixo (edição é via duplo clique ou digitação)
+      e.preventDefault();
+      moveActiveCell(e.shiftKey ? -1 : 1, 0);
+    } else if (e.key === 'F2') {
+      if (readOnly) return;
       e.preventDefault();
       startEditing(activeCell.rowId, activeCell.colIndex);
+    } else if (e.key === 'Escape') {
+      if (invalidCells.size > 0) {
+        setInvalidCells(new Map());
+      } else if (activeRowIndex >= 0) {
+        const coord: CellCoord = { rowIndex: activeRowIndex, colIndex: activeCell.colIndex };
+        setAnchorCoord(coord);
+        setSelectionRanges([{ start: coord, end: coord }]);
+      }
     } else if (e.key === 'Backspace' || e.key === 'Delete') {
+      if (readOnly) return;
       e.preventDefault();
-      onUpdateCell(activeCell.rowId, activeCol.key, '');
+      if (selectedCellCount > 1) {
+        const { patches, clearedCells } = buildClearSelectionPatches(
+          visibleRows,
+          effectiveRanges,
+          PLAN_COLUMNS,
+        );
+        if (patches.length > 0) {
+          onApplyBatchPatches(patches, 'exclusão de células');
+          onNotify(`${clearedCells} célula(s) limpa(s). Use Ctrl+Z para desfazer.`);
+        }
+      } else if ((activeRow[activeCol.key] ?? '') !== '') {
+        onUpdateCell(activeCell.rowId, activeCol.key, '');
+      }
+      if (invalidCells.size > 0) {
+        setInvalidCells(new Map());
+      }
     } else if (
+      !readOnly &&
       e.key.length === 1 &&
-      !e.ctrlKey &&
-      !e.metaKey &&
+      !mod &&
       !e.altKey &&
       activeCol.kind !== 'date'
     ) {
@@ -347,35 +585,77 @@ export function PlanSpreadsheet({
     }
   };
 
-  // Native paste directly onto the spreadsheet grid
+  // Native paste directly onto the spreadsheet grid (atomic validation + single-fill + matrix paste)
   const handleGridPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    if (readOnly) return;
     const target = e.target as HTMLElement;
     const isInput = target.tagName === 'INPUT' || target.tagName === 'TEXTAREA';
     if (isInput || editing) return;
-    if (!activeCell) return;
+    if (!activeCell || activeRowIndex < 0) return;
 
     const text = e.clipboardData.getData('text/plain');
     if (!text) return;
 
-    const rowIdx = visibleRowIndexMap.get(activeCell.rowId) ?? 0;
-    const hasTabsOrLines = text.includes('\t') || text.trimEnd().includes('\n');
-
     e.preventDefault();
-    if (!hasTabsOrLines) {
-      const col = PLAN_COLUMNS[activeCell.colIndex];
-      onUpdateCell(activeCell.rowId, col.key, normalizeCellString(text.trim(), col.key));
+    const matrix = parseClipboardTsv(text);
+    if (matrix.length === 0) return;
+
+    const anchor: CellCoord = { rowIndex: activeRowIndex, colIndex: activeCell.colIndex };
+    const plan = buildBulkPastePlan({
+      visibleRows,
+      activeCell: anchor,
+      ranges: effectiveRanges,
+      matrix,
+      products,
+      columns: PLAN_COLUMNS,
+    });
+
+    if (!plan.ok) {
+      const nextInvalid = new Map<string, InvalidPasteCell>();
+      for (const inv of plan.invalidCells) {
+        nextInvalid.set(cellCoordKey(inv.rowId, inv.colIndex), inv);
+      }
+      setInvalidCells(nextInvalid);
+      onValidationError(plan.errorMessage ?? 'Colagem bloqueada por dados inválidos.');
       return;
     }
 
-    const matrix = parseDelimitedMatrix(text, '\t');
-    const mapped = mapMatrixToIncomingRows(matrix, activeCell.colIndex);
-    if (mapped.rows.length > 0) {
-      onPasteMatrixAtCell(rowIdx, activeCell.colIndex, mapped.rows);
+    setInvalidCells(new Map());
+
+    // Highlight pasted destination rectangle when pasting a multi-cell matrix
+    if (plan.mode === 'matrix' && (matrix.length > 1 || (matrix[0]?.length ?? 0) > 1)) {
+      const maxCols = Math.max(...matrix.map((r) => r.length));
+      const endCoord: CellCoord = {
+        rowIndex: Math.min(visibleRows.length - 1, anchor.rowIndex + matrix.length - 1),
+        colIndex: Math.min(PLAN_COLUMNS.length - 1, anchor.colIndex + maxCols - 1),
+      };
+      setAnchorCoord(anchor);
+      setSelectionRanges([{ start: anchor, end: endCoord }]);
     }
+
+    if (plan.patches.length === 0) {
+      onNotify('Os valores colados já correspondem aos dados atuais.');
+      return;
+    }
+
+    const label = plan.mode === 'single-fill' ? 'preenchimento em massa' : 'colagem em massa';
+    onApplyBatchPatches(plan.patches, label);
+
+    const statusNotes: string[] = [];
+    if (plan.statusPiAutoUpdatedCount > 0) {
+      statusNotes.push(`${plan.statusPiAutoUpdatedCount} Status PI → Análise CQ`);
+    }
+    if (plan.statusPaAutoUpdatedCount > 0) {
+      statusNotes.push(`${plan.statusPaAutoUpdatedCount} Status PA → Finalizado`);
+    }
+    const suffix = statusNotes.length > 0 ? ` (${statusNotes.join(', ')})` : '';
+    onNotify(
+      `Colagem concluída: ${plan.affectedCells} célula(s) em ${plan.patches.length} linha(s)${suffix}.`,
+    );
   };
 
   return (
-    <div className="flex flex-col flex-1 min-h-0 bg-white border-t border-slate-200">
+    <div className="flex flex-col flex-1 min-h-0 mx-3 my-2.5 bg-white border border-slate-200 rounded-lg overflow-hidden">
       {/* Shared datalists for editable dropdown columns (allows preset or custom text) */}
       <datalist id="pcp-datalist-status-pi">
         {STATUS_PI_OPTIONS.map((opt) => (
@@ -433,14 +713,14 @@ export function PlanSpreadsheet({
         <input
           type={activeCol?.kind === 'date' ? 'date' : 'text'}
           list={activeCol ? getDatalistId(activeCol, activeRow?.produto, products) : undefined}
-          disabled={!activeRow || !activeCol}
+          disabled={readOnly || !activeRow || !activeCol}
           value={
             editing
               ? draftValue
               : activeCellValue
           }
           onChange={(e) => {
-            if (!activeRow || !activeCol) return;
+            if (readOnly || !activeRow || !activeCol) return;
             const val = e.target.value;
             if (editing) {
               setDraftValue(val);
@@ -449,7 +729,7 @@ export function PlanSpreadsheet({
             }
           }}
           onKeyDown={(e) => {
-            if (!activeRow || !activeCol) return;
+            if (readOnly || !activeRow || !activeCol) return;
             if (e.key === 'Enter') {
               e.preventDefault();
               if (editing) {
@@ -461,14 +741,26 @@ export function PlanSpreadsheet({
           }}
           aria-label="Barra de edição da célula ativa"
           placeholder={
-            activeRow && activeCol
-              ? `Editar "${activeCol.label}"...`
-              : 'Clique em qualquer célula para editar diretamente'
+            readOnly
+              ? 'Modo consulta — somente leitura'
+              : activeRow && activeCol
+                ? `Editar "${activeCol.label}"...`
+                : 'Clique em qualquer célula para editar diretamente'
           }
           className="flex-1 min-w-0 px-2.5 py-1 bg-white border border-slate-300 rounded text-xs font-mono text-slate-900 placeholder:font-sans placeholder:text-slate-400 disabled:bg-slate-100 disabled:text-slate-400 focus:outline-none focus:border-blue-600 focus:ring-1 focus:ring-blue-600"
         />
+        {selectedCellCount > 1 && (
+          <span
+            data-testid="selected-cells-count"
+            className="px-1.5 py-0.5 bg-blue-50 border border-blue-200 rounded text-[11px] font-mono tabular-nums text-blue-800 whitespace-nowrap shrink-0"
+          >
+            {selectedCellCount} cél.
+          </span>
+        )}
         <span className="hidden lg:inline text-[11px] text-slate-500 whitespace-nowrap shrink-0">
-          Setas navegam · Enter edita · Ctrl+V cola do Excel
+          {readOnly
+            ? 'Setas navegam · Shift/Ctrl seleciona · Ctrl+C copia · Somente leitura'
+            : 'Setas navegam · Shift/Ctrl seleciona · Enter desce · Duplo clique edita · Ctrl+C/V/X/Z'}
         </span>
       </div>
 
@@ -491,34 +783,62 @@ export function PlanSpreadsheet({
             {PLAN_COLUMNS.map((col) => (
               <col key={col.key} style={{ width: columnWidths[col.key] ?? col.defaultWidth }} />
             ))}
-            <col style={{ width: 86 }} />
+            {!readOnly && <col style={{ width: 86 }} />}
           </colgroup>
 
           <thead className="sticky top-0 z-20 select-none">
+            {/* Nível 1: Agrupamento visual por etapas do processo produtivo */}
             <tr>
-              {/* Select all sticky checkbox */}
+              {/* Select all sticky checkbox (auxiliary column, outside 36-column count) */}
               <th
                 scope="col"
-                className="sticky left-0 z-30 bg-slate-100 border-t-2 border-t-slate-400 border-r border-b border-slate-300 px-1 py-2 text-center align-middle"
+                rowSpan={2}
+                className="sticky left-0 z-30 bg-slate-50 border-r border-b border-slate-200 px-1 py-2 text-center align-middle"
               >
                 <input
                   type="checkbox"
                   checked={allVisibleSelected}
                   onChange={onToggleSelectAllVisible}
                   aria-label="Selecionar todas as linhas visíveis"
-                  className="rounded border-slate-400 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                  className="rounded border-slate-400 text-[#0d2137] focus:ring-[#0d2137] cursor-pointer"
                 />
               </th>
 
-              {/* Row number sticky column */}
+              {/* Row number sticky column (auxiliary column, outside 36-column count) */}
               <th
                 scope="col"
-                className="sticky left-[36px] z-30 bg-slate-100 border-t-2 border-t-slate-400 border-r border-b border-slate-300 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.12)] px-1 py-2 text-center text-[11px] font-mono font-medium text-slate-500 align-middle"
+                rowSpan={2}
+                className="sticky left-[36px] z-30 bg-slate-50 border-r border-b border-slate-200 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.08)] px-1 py-2 text-center text-[11px] font-mono font-medium text-slate-500 align-middle"
               >
                 #
               </th>
 
-              {/* All 36 Required Columns in exact original sequence */}
+              {PLAN_COLUMN_GROUPS.map((group) => (
+                <th
+                  key={group.id}
+                  scope="colgroup"
+                  colSpan={group.colSpan}
+                  data-group-header={group.id}
+                  className={`px-2 py-1.5 text-center align-middle text-[11px] font-bold tracking-wide leading-tight border-b border-slate-300 whitespace-nowrap overflow-hidden text-ellipsis ${group.className}`}
+                >
+                  {group.label}
+                </th>
+              ))}
+
+              {/* Sticky right row actions column on md+ (auxiliary column, outside 36-column count) */}
+              {!readOnly && (
+                <th
+                  scope="col"
+                  rowSpan={2}
+                  className="md:sticky md:right-0 z-30 bg-slate-50 border-l border-b border-slate-200 md:shadow-[-2px_0_4px_-2px_rgba(15,23,42,0.08)] px-1 py-2 text-center text-[11px] font-medium text-slate-600 align-middle"
+                >
+                  Ações
+                </th>
+              )}
+            </tr>
+
+            {/* Nível 2: Nomes individuais das 36 colunas originais */}
+            <tr>
               {PLAN_COLUMNS.map((col) => {
                 const isSorted = sort?.key === col.key;
                 const activeFilter = filters[col.key];
@@ -527,12 +847,15 @@ export function PlanSpreadsheet({
                     ((activeFilter.search && activeFilter.search.trim()) ||
                       activeFilter.selectedValues !== undefined),
                 );
+                const isGroupEnd = GROUP_END_INDICES.has(col.index);
                 return (
                   <th
                     key={col.key}
                     scope="col"
                     data-col-header={col.index}
-                    className={`relative group border-r border-b border-slate-300 px-2 py-1.5 text-left align-middle font-semibold text-slate-800 ${HEADER_TONE_CLASSES[col.tone]}`}
+                    className={`relative group border-b border-slate-200 ${
+                      isGroupEnd ? 'border-r-2 border-r-slate-300' : 'border-r border-slate-200'
+                    } px-2 py-2 text-left align-middle font-semibold text-slate-700 ${HEADER_TONE_CLASSES[col.tone]}`}
                   >
                     <div className="flex items-start justify-between gap-1 pr-1.5">
                       <button
@@ -591,14 +914,6 @@ export function PlanSpreadsheet({
                   </th>
                 );
               })}
-
-              {/* Sticky right row actions column on md+ */}
-              <th
-                scope="col"
-                className="md:sticky md:right-0 z-30 bg-slate-100 border-t-2 border-t-slate-400 border-l border-b border-slate-300 md:shadow-[-2px_0_4px_-2px_rgba(15,23,42,0.12)] px-1 py-2 text-center text-[11px] font-medium text-slate-600 align-middle"
-              >
-                Ações
-              </th>
             </tr>
           </thead>
 
@@ -613,13 +928,14 @@ export function PlanSpreadsheet({
                       <div className="h-3.5 bg-slate-100 rounded animate-pulse" />
                     </td>
                   ))}
-                  <td className="sticky right-0 z-10 bg-white border-l border-slate-200" />
+                  {!readOnly && <td className="sticky right-0 z-10 bg-white border-l border-slate-200" />}
                 </tr>
               ))
             ) : visibleRows.length === 0 ? (
               <tr>
-                <td colSpan={PLAN_COLUMNS.length + 3} className="py-16 px-6 text-left md:text-center bg-white">
-                  <div className="max-w-md mx-auto">
+                <td colSpan={PLAN_COLUMNS.length + (readOnly ? 2 : 3)} className="py-16 px-0 bg-white">
+                  <div className="sticky left-0 w-[calc(100vw-2rem)] max-w-full px-6 flex flex-col items-center text-center">
+                    <div className="max-w-md">
                     <p className="text-sm font-semibold text-slate-800">
                       {allRows.length === 0
                         ? 'Nenhuma linha cadastrada no plano ainda'
@@ -627,10 +943,12 @@ export function PlanSpreadsheet({
                     </p>
                     <p className="text-xs text-slate-500 mt-1.5 leading-relaxed">
                       {allRows.length === 0
-                        ? 'Adicione uma nova linha para começar a programar, importe sua planilha Excel com as 36 colunas ou carregue exemplos de referência.'
+                        ? readOnly
+                          ? 'Aguarde um planejador ou administrador incluir os registros do plano de produção.'
+                          : 'Adicione uma nova linha para começar a programar, importe sua planilha Excel com as 36 colunas ou carregue exemplos de referência.'
                         : 'Ajuste os filtros das colunas ou limpe a busca para visualizar os registros.'}
                     </p>
-                    {allRows.length === 0 && (
+                    {allRows.length === 0 && !readOnly && (
                       <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
                         <button
                           type="button"
@@ -655,13 +973,28 @@ export function PlanSpreadsheet({
                         </button>
                       </div>
                     )}
+                    </div>
                   </div>
                 </td>
               </tr>
             ) : (
               visibleRows.map((row, rowIdx) => {
                 const isSelected = selectedRowIds.has(row.id);
-                const rowBg = isSelected ? 'bg-blue-50/70' : rowIdx % 2 === 1 ? 'bg-slate-50/45' : 'bg-white';
+                const isActiveRow = activeCell?.rowId === row.id;
+                const rowBg = isSelected
+                  ? 'bg-blue-50/80'
+                  : isActiveRow
+                    ? 'bg-blue-50/45'
+                    : rowIdx % 2 === 1
+                      ? 'bg-slate-50/60'
+                      : 'bg-white';
+                const stickyBg = isSelected
+                  ? 'bg-blue-50'
+                  : isActiveRow
+                    ? 'bg-blue-50/75'
+                    : rowIdx % 2 === 1
+                      ? 'bg-slate-50'
+                      : 'bg-white';
                 const batchKey = getPiBatchGroupKey(row);
                 const linkedGroup = batchKey ? piBatchGroups.get(batchKey) : undefined;
                 const isMixedLinked = Boolean(linkedGroup && linkedGroup.length >= 2);
@@ -675,13 +1008,12 @@ export function PlanSpreadsheet({
                     data-testid="plan-row"
                     data-row-id={row.id}
                     data-batch-linked={isMixedLinked ? 'true' : undefined}
-                    className={`group h-9 ${rowBg} hover:bg-blue-50/40 transition-colors`}
+                    data-active-row={isActiveRow ? 'true' : undefined}
+                    className={`group h-9 ${rowBg} hover:bg-blue-50/50 transition-colors`}
                   >
                     {/* Sticky Checkbox */}
                     <td
-                      className={`sticky left-0 z-10 border-r border-b border-slate-200 px-1 text-center ${
-                        isSelected ? 'bg-blue-50' : rowIdx % 2 === 1 ? 'bg-slate-50' : 'bg-white'
-                      } group-hover:bg-blue-50/60`}
+                      className={`sticky left-0 z-10 border-r border-b border-slate-200 px-1 text-center ${stickyBg} group-hover:bg-blue-50/70`}
                     >
                       <input
                         type="checkbox"
@@ -696,10 +1028,8 @@ export function PlanSpreadsheet({
                     <td
                       title={rowIndexTooltip}
                       className={`sticky left-[36px] z-10 border-r border-b border-slate-300 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.08)] px-0.5 text-center font-mono text-[11px] tabular-nums ${
-                        isMixedLinked ? 'text-blue-700 font-semibold' : 'text-slate-500'
-                      } ${
-                        isSelected ? 'bg-blue-50' : rowIdx % 2 === 1 ? 'bg-slate-50' : 'bg-white'
-                      } group-hover:bg-blue-50/60`}
+                        isMixedLinked ? 'text-blue-700 font-semibold' : isActiveRow ? 'text-blue-800 font-semibold' : 'text-slate-500'
+                      } ${stickyBg} group-hover:bg-blue-50/70`}
                     >
                       <div className="flex items-center justify-center gap-0.5">
                         {isMixedLinked && (
@@ -714,8 +1044,12 @@ export function PlanSpreadsheet({
 
                     {/* 36 Editable Cells */}
                     {PLAN_COLUMNS.map((col, colIdx) => {
+                      const coord: CellCoord = { rowIndex: rowIdx, colIndex: colIdx };
                       const isActive = activeCell?.rowId === row.id && activeCell.colIndex === colIdx;
                       const isEditingThis = isActive && editing;
+                      const edges = getSelectionEdges(coord, effectiveRanges);
+                      const isInSelection = edges.selected;
+                      const invalidInfo = invalidCells.get(cellCoordKey(row.id, colIdx));
                       const rawValue = row[col.key] ?? '';
                       const displayValue = formatCellValueForDisplay(rawValue, col);
                       const isMono = col.kind === 'code' || col.kind === 'number' || col.kind === 'date';
@@ -727,34 +1061,124 @@ export function PlanSpreadsheet({
                         col.kind === 'number' &&
                         rawValue !== '' &&
                         (rawValue.includes(',') || (rawValue.includes('.') && !/^\d{1,3}(\.\d{3})+$/.test(rawValue.trim())));
-                      const cellTooltip = needsStatusReview
-                        ? `${rawValue} — Valor fora da lista oficial. Revise manualmente.`
-                        : hasRoundedDiff
-                          ? `Exibido: ${displayValue} · Valor exato: ${rawValue}`
-                          : displayValue || undefined;
+                      const cellTooltip = invalidInfo
+                        ? `Erro de validação: ${invalidInfo.error}`
+                        : needsStatusReview
+                          ? `${rawValue} — Valor fora da lista oficial. Revise manualmente.`
+                          : hasRoundedDiff
+                            ? `Exibido: ${displayValue} · Valor exato: ${rawValue}`
+                            : displayValue || undefined;
+
+                      const selectionBg = invalidInfo
+                        ? 'bg-rose-100/90'
+                        : isInSelection && !isActive && selectedCellCount > 1
+                          ? 'bg-blue-100/60'
+                          : '';
 
                       return (
                         <td
                           key={col.key}
                           data-cell={`${row.id}:${colIdx}`}
+                          data-selected={isInSelection ? 'true' : undefined}
+                          data-invalid={invalidInfo ? 'true' : undefined}
                           data-review-required={needsStatusReview ? 'true' : undefined}
-                          onClick={() => {
-                            if (isEditingThis) return;
-                            if (isActive) {
-                              startEditing(row.id, colIdx);
+                          onMouseDown={(e) => {
+                            if (e.button !== 0 || isEditingThis) return;
+                            // Keep focus on the grid container for keyboard shortcuts & paste
+                            scrollContainerRef.current?.focus({ preventScroll: true });
+                            if (invalidCells.size > 0 && !e.shiftKey && !(e.ctrlKey || e.metaKey)) {
+                              setInvalidCells(new Map());
+                            }
+                            setEditing(false);
+                            setActiveCell({ rowId: row.id, colIndex: colIdx });
+
+                            if (e.shiftKey) {
+                              const base = anchorCoord ?? coord;
+                              if (!anchorCoord) setAnchorCoord(base);
+                              setSelectionRanges([{ start: base, end: coord }]);
+                              isDraggingRef.current = true;
+                              dragStartRef.current = base;
+                              dragBaseRangesRef.current = [];
+                            } else if (e.ctrlKey || e.metaKey) {
+                              const nextRange: SelectionRange = { start: coord, end: coord };
+                              const nextBase = [...effectiveRanges, nextRange];
+                              setAnchorCoord(coord);
+                              setSelectionRanges(nextBase);
+                              isDraggingRef.current = true;
+                              dragStartRef.current = coord;
+                              dragBaseRangesRef.current = effectiveRanges;
                             } else {
-                              setActiveCell({ rowId: row.id, colIndex: colIdx });
-                              setEditing(false);
+                              setAnchorCoord(coord);
+                              setSelectionRanges([{ start: coord, end: coord }]);
+                              isDraggingRef.current = true;
+                              dragStartRef.current = coord;
+                              dragBaseRangesRef.current = [];
                             }
                           }}
-                          onDoubleClick={() => startEditing(row.id, colIdx)}
+                          onMouseEnter={() => {
+                            if (!isDraggingRef.current || !dragStartRef.current) return;
+                            const nextRange: SelectionRange = {
+                              start: dragStartRef.current,
+                              end: coord,
+                            };
+                            setSelectionRanges([...dragBaseRangesRef.current, nextRange]);
+                          }}
+                          onDoubleClick={() => {
+                            if (!readOnly) startEditing(row.id, colIdx);
+                          }}
                           title={cellTooltip}
-                          className={`border-r border-b border-slate-200 p-0 relative cursor-cell ${statusTint} ${
-                            needsStatusReview ? 'outline-1 -outline-offset-1 outline-amber-400/80' : ''
+                          className={`border-r border-b border-slate-200 p-0 relative ${
+                            readOnly ? 'cursor-default' : 'cursor-cell'
                           } ${
-                            isActive ? 'ring-2 ring-inset ring-blue-700 z-[5]' : ''
+                            isEditingThis ? '' : 'select-none'
+                          } ${selectionBg || statusTint} ${
+                            needsStatusReview && !invalidInfo ? 'outline-1 -outline-offset-1 outline-amber-400/80' : ''
+                          } ${
+                            invalidInfo
+                              ? 'ring-2 ring-inset ring-rose-600 z-[8]'
+                              : isActive
+                                ? 'z-[7]'
+                                : isInSelection
+                                  ? 'z-[5]'
+                                  : ''
                           }`}
                         >
+                          {/* Crisp Excel-like outer selection borders (pure Tailwind, zero layout shift) */}
+                          {!isEditingThis && !invalidInfo && edges.selected && (
+                            <>
+                              {edges.top && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0 left-0 right-0 h-[2px] bg-blue-700 z-[6]"
+                                />
+                              )}
+                              {edges.bottom && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute bottom-0 left-0 right-0 h-[2px] bg-blue-700 z-[6]"
+                                />
+                              )}
+                              {edges.left && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0 bottom-0 left-0 w-[2px] bg-blue-700 z-[6]"
+                                />
+                              )}
+                              {edges.right && (
+                                <span
+                                  aria-hidden="true"
+                                  className="pointer-events-none absolute top-0 bottom-0 right-0 w-[2px] bg-blue-700 z-[6]"
+                                />
+                              )}
+                            </>
+                          )}
+                          {/* Inner active-cell border when multiple cells are selected */}
+                          {!isEditingThis && !invalidInfo && isActive && selectedCellCount > 1 && (
+                            <span
+                              aria-hidden="true"
+                              className="pointer-events-none absolute inset-0 ring-2 ring-inset ring-blue-700/85 z-[7]"
+                            />
+                          )}
                           {isEditingThis ? (
                             col.key === 'produto' && !manualProductMode ? (
                               <select
@@ -968,13 +1392,23 @@ export function PlanSpreadsheet({
                                 aria-label={`Editar ${col.label} da linha ${rowIdx + 1}`}
                                 className={`w-full h-9 px-2 bg-white text-xs text-slate-900 focus:outline-none ${
                                   isMono ? 'font-mono tabular-nums' : 'font-sans'
-                                } ${col.align === 'right' ? 'text-right' : 'text-left'}`}
+                                } ${
+                                  col.kind === 'date'
+                                    ? 'text-center'
+                                    : col.align === 'right'
+                                      ? 'text-right'
+                                      : 'text-left'
+                                }`}
                               />
                             )
                           ) : (
                             <div
                               className={`h-9 px-2 flex items-center gap-1 text-xs ${
-                                col.align === 'right' ? 'justify-end text-right' : 'justify-start text-left'
+                                col.kind === 'date'
+                                  ? 'justify-center text-center'
+                                  : col.align === 'right'
+                                    ? 'justify-end text-right'
+                                    : 'justify-start text-left'
                               } ${isMono ? 'font-mono tabular-nums' : 'font-sans'}`}
                             >
                               {needsStatusReview && (
@@ -990,12 +1424,13 @@ export function PlanSpreadsheet({
                               >
                                 {displayValue}
                               </span>
-                              {(col.key === 'produto' ||
-                                col.key === 'biorreator' ||
-                                col.key === 'statusPi' ||
-                                col.key === 'statusPa' ||
-                                (col.key === 'skuPa' &&
-                                  Boolean(findProductByName(row.produto, products)?.skuPaVariants.length))) && (
+                              {!readOnly &&
+                                (col.key === 'produto' ||
+                                  col.key === 'biorreator' ||
+                                  col.key === 'statusPi' ||
+                                  col.key === 'statusPa' ||
+                                  (col.key === 'skuPa' &&
+                                    Boolean(findProductByName(row.produto, products)?.skuPaVariants.length))) && (
                                 <ChevronDown
                                   aria-hidden="true"
                                   className="w-3 h-3 text-slate-400 shrink-0 opacity-60 group-hover:opacity-100"
@@ -1008,41 +1443,41 @@ export function PlanSpreadsheet({
                     })}
 
                     {/* Sticky Row Actions on md+ */}
-                    <td
-                      className={`md:sticky md:right-0 z-10 border-l border-b border-slate-300 md:shadow-[-2px_0_4px_-2px_rgba(15,23,42,0.08)] px-1 text-center ${
-                        isSelected ? 'bg-blue-50' : rowIdx % 2 === 1 ? 'bg-slate-50' : 'bg-white'
-                      } group-hover:bg-blue-50/60`}
-                    >
-                      <div className="flex items-center justify-center gap-0.5">
-                        <button
-                          type="button"
-                          onClick={() => onCreateMixedOrder(row.id)}
-                          aria-label={`Criar ordem mista na linha ${rowIdx + 1}`}
-                          title="Ordem mista: adicionar outro destino PA ao mesmo lote PI (sem duplicar volume PI)"
-                          className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 rounded transition-colors cursor-pointer"
-                        >
-                          <GitFork className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDuplicateRow(row.id)}
-                          aria-label={`Duplicar linha ${rowIdx + 1}`}
-                          title="Duplicar linha (cópia completa)"
-                          className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 rounded transition-colors cursor-pointer"
-                        >
-                          <Copy className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDeleteRow(row.id)}
-                          aria-label={`Excluir linha ${rowIdx + 1}`}
-                          title="Excluir linha"
-                          className="p-1 text-slate-500 hover:text-rose-700 hover:bg-rose-100/70 rounded transition-colors cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
+                    {!readOnly && (
+                      <td
+                        className={`md:sticky md:right-0 z-10 border-l border-b border-slate-300 md:shadow-[-2px_0_4px_-2px_rgba(15,23,42,0.08)] px-1 text-center ${stickyBg} group-hover:bg-blue-50/70`}
+                      >
+                        <div className="flex items-center justify-center gap-0.5">
+                          <button
+                            type="button"
+                            onClick={() => onCreateMixedOrder(row.id)}
+                            aria-label={`Criar ordem mista na linha ${rowIdx + 1}`}
+                            title="Ordem mista: adicionar outro destino PA ao mesmo lote PI (sem duplicar volume PI)"
+                            className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 rounded transition-colors cursor-pointer"
+                          >
+                            <GitFork className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDuplicateRow(row.id)}
+                            aria-label={`Duplicar linha ${rowIdx + 1}`}
+                            title="Duplicar linha (cópia completa)"
+                            className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 rounded transition-colors cursor-pointer"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onDeleteRow(row.id)}
+                            aria-label={`Excluir linha ${rowIdx + 1}`}
+                            title="Excluir linha"
+                            className="p-1 text-slate-500 hover:text-rose-700 hover:bg-rose-100/70 rounded transition-colors cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </td>
+                    )}
                   </tr>
                 );
               })
