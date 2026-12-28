@@ -1,0 +1,372 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isVerifiedUser() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function planRowKeys() {
+      return [
+        'ownerId',
+        'rowOrder',
+        'skuPi',
+        'biorreator',
+        'produto',
+        'planoDemandaPiDoses',
+        'planoDemandaPiSh',
+        'planoVolumePiDoses',
+        'planoVolumePiSache',
+        'volumeRealizadoPiDoses',
+        'semanaPi',
+        'dataEnvasePi',
+        'ordemPi',
+        'lotePi',
+        'maquinaEnvase',
+        'statusPi',
+        'skuPa',
+        'shsRealizadosPi',
+        'planoDemandaPaDoses',
+        'planoVolumePaDoses',
+        'semanaPa',
+        'previsaoLiberacaoPa',
+        'dataRealizadoPa',
+        'ordemPa',
+        'lotePa',
+        'volumePaDoses',
+        'volumePaSh',
+        'volumePaL',
+        'statusPa',
+        'detalhesPlano',
+        'perdaPiLitros',
+        'perdaPiDoses',
+        'tipoPerdaPi',
+        'comentariosPi',
+        'perdaPaLitros',
+        'perdaPaDoses',
+        'tipoPerdaPa',
+        'comentariosPa',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function mutablePlanRowKeys() {
+      return [
+        'rowOrder',
+        'skuPi',
+        'biorreator',
+        'produto',
+        'planoDemandaPiDoses',
+        'planoDemandaPiSh',
+        'planoVolumePiDoses',
+        'planoVolumePiSache',
+        'volumeRealizadoPiDoses',
+        'semanaPi',
+        'dataEnvasePi',
+        'ordemPi',
+        'lotePi',
+        'maquinaEnvase',
+        'statusPi',
+        'skuPa',
+        'shsRealizadosPi',
+        'planoDemandaPaDoses',
+        'planoVolumePaDoses',
+        'semanaPa',
+        'previsaoLiberacaoPa',
+        'dataRealizadoPa',
+        'ordemPa',
+        'lotePa',
+        'volumePaDoses',
+        'volumePaSh',
+        'volumePaL',
+        'statusPa',
+        'detalhesPlano',
+        'perdaPiLitros',
+        'perdaPiDoses',
+        'tipoPerdaPi',
+        'comentariosPi',
+        'perdaPaLitros',
+        'perdaPaDoses',
+        'tipoPerdaPa',
+        'comentariosPa',
+        'updatedAt'
+      ];
+    }
+
+    function isValidPlanRow(data, userId) {
+      return data.keys().hasAll(planRowKeys())
+        && data.keys().hasOnly(planRowKeys())
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.rowOrder is number
+        && data.rowOrder >= 0
+        && data.rowOrder <= 10000000
+        && isStr(data.skuPi, 120)
+        && isStr(data.biorreator, 120)
+        && isStr(data.produto, 240)
+        && isStr(data.planoDemandaPiDoses, 64)
+        && isStr(data.planoDemandaPiSh, 64)
+        && isStr(data.planoVolumePiDoses, 64)
+        && isStr(data.planoVolumePiSache, 64)
+        && isStr(data.volumeRealizadoPiDoses, 64)
+        && isStr(data.semanaPi, 64)
+        && isStr(data.dataEnvasePi, 32)
+        && isStr(data.ordemPi, 120)
+        && isStr(data.lotePi, 120)
+        && isStr(data.maquinaEnvase, 120)
+        && isStr(data.statusPi, 80)
+        && isStr(data.skuPa, 120)
+        && isStr(data.shsRealizadosPi, 64)
+        && isStr(data.planoDemandaPaDoses, 64)
+        && isStr(data.planoVolumePaDoses, 64)
+        && isStr(data.semanaPa, 64)
+        && isStr(data.previsaoLiberacaoPa, 32)
+        && isStr(data.dataRealizadoPa, 32)
+        && isStr(data.ordemPa, 120)
+        && isStr(data.lotePa, 120)
+        && isStr(data.volumePaDoses, 64)
+        && isStr(data.volumePaSh, 64)
+        && isStr(data.volumePaL, 64)
+        && isStr(data.statusPa, 80)
+        && isStr(data.detalhesPlano, 2000)
+        && isStr(data.perdaPiLitros, 64)
+        && isStr(data.perdaPiDoses, 64)
+        && isStr(data.tipoPerdaPi, 160)
+        && isStr(data.comentariosPi, 2000)
+        && isStr(data.perdaPaLitros, 64)
+        && isStr(data.perdaPaDoses, 64)
+        && isStr(data.tipoPerdaPa, 160)
+        && isStr(data.comentariosPa, 2000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/planRows/{rowId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(rowId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow list: if isVerifiedOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(rowId)
+        && isValidPlanRow(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(rowId)
+        && isValidPlanRow(incoming(), userId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(mutablePlanRowKeys());
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(rowId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    function productKeys() {
+      return [
+        'ownerId',
+        'name',
+        'skuPi',
+        'skuPaNacional',
+        'skuPaVariants',
+        'volumePadraoPi',
+        'isSystemDefault',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function allowedProductKeys() {
+      return [
+        'ownerId',
+        'name',
+        'skuPi',
+        'skuPaNacional',
+        'skuPaVariants',
+        'volumePadraoPi',
+        'sapAliases',
+        'isSystemDefault',
+        'createdAt',
+        'updatedAt'
+      ];
+    }
+
+    function mutableProductKeys() {
+      return [
+        'name',
+        'skuPi',
+        'skuPaNacional',
+        'skuPaVariants',
+        'volumePadraoPi',
+        'sapAliases',
+        'isSystemDefault',
+        'updatedAt'
+      ];
+    }
+
+    function isValidProduct(data, userId) {
+      return data.keys().hasAll(productKeys())
+        && data.keys().hasOnly(allowedProductKeys())
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.name is string
+        && data.name.size() >= 1
+        && data.name.size() <= 240
+        && isStr(data.skuPi, 120)
+        && isStr(data.skuPaNacional, 120)
+        && data.skuPaVariants is list
+        && data.skuPaVariants.size() <= 20
+        && isStr(data.volumePadraoPi, 64)
+        && (!('sapAliases' in data) || (data.sapAliases is list && data.sapAliases.size() <= 30 && (data.sapAliases.size() == 0 || data.sapAliases[0] is string)))
+        && data.isSystemDefault is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId}/products/{productId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow list: if isVerifiedOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && isValidProduct(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && isValidProduct(incoming(), userId)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(mutableProductKeys());
+
+      allow delete: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(productId)
+        && existing().ownerId == request.auth.uid;
+    }
+
+    function sapImportKeys() {
+      return [
+        'ownerId',
+        'fileName',
+        'userEmail',
+        'userName',
+        'totalSapRows',
+        'matchedInBase',
+        'updatedCount',
+        'unchangedCount',
+        'notFoundCount',
+        'inconsistencyCount',
+        'changes',
+        'importedAt'
+      ];
+    }
+
+    function isNonNegCount(val) {
+      return val is number && val >= 0 && val <= 100000;
+    }
+
+    function isValidSapImport(data, userId) {
+      return data.keys().hasAll(sapImportKeys())
+        && data.keys().hasOnly(sapImportKeys())
+        && data.ownerId is string
+        && data.ownerId.size() >= 1
+        && data.ownerId.size() <= 128
+        && data.ownerId.matches('^[a-zA-Z0-9_\\-]+$')
+        && data.ownerId == userId
+        && data.ownerId == request.auth.uid
+        && data.fileName is string
+        && data.fileName.size() >= 1
+        && data.fileName.size() <= 240
+        && isStr(data.userEmail, 160)
+        && isStr(data.userName, 160)
+        && isNonNegCount(data.totalSapRows)
+        && isNonNegCount(data.matchedInBase)
+        && isNonNegCount(data.updatedCount)
+        && isNonNegCount(data.unchangedCount)
+        && isNonNegCount(data.notFoundCount)
+        && isNonNegCount(data.inconsistencyCount)
+        && data.changes is list
+        && data.changes.size() <= 490
+        && (data.changes.size() == 0 || data.changes[0] is map)
+        && data.importedAt is timestamp;
+    }
+
+    match /users/{userId}/sapImports/{importId} {
+      allow get: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(importId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow list: if isVerifiedOwner(userId)
+        && resource.data.ownerId == request.auth.uid;
+
+      allow create: if isVerifiedOwner(userId)
+        && isValidId(userId)
+        && isValidId(importId)
+        && isValidSapImport(incoming(), userId)
+        && incoming().importedAt == request.time;
+
+      allow update, delete: if false;
+    }
+  }
+}

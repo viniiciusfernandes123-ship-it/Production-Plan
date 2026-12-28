@@ -1,0 +1,6 @@
+{
+  "name": "Plano PCP — Gestão do Plano",
+  "description": "Ferramenta operacional de programação e gestão do plano de produção (PI, PA e impactos) com 36 colunas contínuas, edição inline, importação e exportação em Excel.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
