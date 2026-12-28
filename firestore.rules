@@ -43,10 +43,15 @@ service cloud.firestore {
       return emailDocId(request.auth.token.email);
     }
 
+    function hasActiveRole(path, allowedRoles) {
+      let userData = get(path).data;
+      return userData.active == true && userData.role in allowedRoles;
+    }
+
     function callerHasRole(allowedRoles) {
       let path = /databases/$(database)/documents/authorizedUsers/$(callerDocId());
       let existsDoc = exists(path);
-      return (existsDoc && get(path).data.active == true && get(path).data.role in allowedRoles)
+      return (existsDoc && hasActiveRole(path, allowedRoles))
         || (!existsDoc && callerEmail() == 'viniicius.fernandes123@gmail.com');
     }
 

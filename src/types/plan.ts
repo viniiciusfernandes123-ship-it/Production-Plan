@@ -220,6 +220,7 @@ export interface PlanRow extends PlanRowFields {
   rowOrder: number;
   createdAtMs?: number;
   updatedAtMs?: number;
+  updatedByEmail?: string;
 }
 
 export type SortDirection = 'asc' | 'desc';

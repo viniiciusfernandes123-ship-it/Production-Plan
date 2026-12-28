@@ -2,16 +2,20 @@ import {
   collection,
   deleteDoc,
   doc,
+  getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
   type Timestamp,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   PLAN_COLUMNS,
@@ -25,6 +29,10 @@ import {
 } from '../types/plan';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { extractFields, normalizeCellString } from '../utils/planLogic';
+import {
+  detectRowEditConflict,
+  type RowEditConflict,
+} from '../utils/syncLogic';
 import type { SapImportAuditChange, SapImportHistoryRecord, SapVolumeUpdateOp } from '../types/sapImport';
 import type {
   SapPaImportAuditChange,
@@ -859,6 +867,68 @@ function buildWorkspaceUpdatePayload(
   return payload;
 }
 
+export class RowConflictError extends Error {
+  readonly conflict: RowEditConflict;
+
+  constructor(conflict: RowEditConflict) {
+    super('Conflito de edição simultânea detectado neste registro.');
+    this.name = 'RowConflictError';
+    this.conflict = conflict;
+  }
+}
+
+function mapWorkspaceRowDoc(id: string, data: Record<string, unknown>): PlanRow {
+  const fields = {} as PlanRowFields;
+  for (const key of PLAN_COLUMN_KEYS) {
+    fields[key] = normalizeCellString(data[key], key);
+  }
+  const createdAtTs = data.createdAt as Timestamp | undefined;
+  const updatedAtTs = data.updatedAt as Timestamp | undefined;
+  return {
+    id,
+    rowOrder: typeof data.rowOrder === 'number' ? data.rowOrder : 0,
+    ...fields,
+    createdAtMs: createdAtTs?.toMillis?.() ?? 0,
+    updatedAtMs: updatedAtTs?.toMillis?.() ?? 0,
+    updatedByEmail: typeof data.updatedByEmail === 'string' ? data.updatedByEmail : '',
+  };
+}
+
+export interface WorkspaceRowsSnapshot {
+  rows: PlanRow[];
+  fromCache: boolean;
+  hasPendingWrites: boolean;
+}
+
+export function subscribeWorkspaceRows(
+  onData: (snapshot: WorkspaceRowsSnapshot) => void,
+  onError: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, WORKSPACE_PLAN_COL),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(2000),
+  );
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      const rows = snap.docs
+        .map((d) => mapWorkspaceRowDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.rowOrder - b.rowOrder || a.id.localeCompare(b.id));
+      onData({
+        rows,
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
+    },
+    (error) => {
+      console.error('Workspace rows listener error:', error);
+      onError(error);
+    },
+  );
+}
+
 export async function fetchWorkspaceRows(): Promise<PlanRow[]> {
   try {
     const q = query(
@@ -868,22 +938,7 @@ export async function fetchWorkspaceRows(): Promise<PlanRow[]> {
       limit(2000),
     );
     const snap = await getDocs(q);
-    return snap.docs.map((d) => {
-      const data = d.data();
-      const fields = {} as PlanRowFields;
-      for (const key of PLAN_COLUMN_KEYS) {
-        fields[key] = normalizeCellString(data[key], key);
-      }
-      const createdAtTs = data.createdAt as Timestamp | undefined;
-      const updatedAtTs = data.updatedAt as Timestamp | undefined;
-      return {
-        id: d.id,
-        rowOrder: typeof data.rowOrder === 'number' ? data.rowOrder : 0,
-        ...fields,
-        createdAtMs: createdAtTs?.toMillis?.() ?? Date.now(),
-        updatedAtMs: updatedAtTs?.toMillis?.() ?? Date.now(),
-      };
-    });
+    return snap.docs.map((d) => mapWorkspaceRowDoc(d.id, d.data() as Record<string, unknown>));
   } catch (error) {
     // Fallback without composite index in case index is still building
     try {
@@ -894,27 +949,26 @@ export async function fetchWorkspaceRows(): Promise<PlanRow[]> {
       );
       const snap = await getDocs(qFallback);
       return snap.docs
-        .map((d) => {
-          const data = d.data();
-          const fields = {} as PlanRowFields;
-          for (const key of PLAN_COLUMN_KEYS) {
-            fields[key] = normalizeCellString(data[key], key);
-          }
-          const createdAtTs = data.createdAt as Timestamp | undefined;
-          const updatedAtTs = data.updatedAt as Timestamp | undefined;
-          return {
-            id: d.id,
-            rowOrder: typeof data.rowOrder === 'number' ? data.rowOrder : 0,
-            ...fields,
-            createdAtMs: createdAtTs?.toMillis?.() ?? Date.now(),
-            updatedAtMs: updatedAtTs?.toMillis?.() ?? Date.now(),
-          };
-        })
-        .sort((a, b) => a.rowOrder - b.rowOrder);
+        .map((d) => mapWorkspaceRowDoc(d.id, d.data() as Record<string, unknown>))
+        .sort((a, b) => a.rowOrder - b.rowOrder || a.id.localeCompare(b.id));
     } catch (innerError) {
       handleFirestoreError(innerError, OperationType.LIST, WORKSPACE_PLAN_COL);
     }
     throw error;
+  }
+}
+
+export async function countWorkspaceRowsOnServer(): Promise<number> {
+  try {
+    const q = query(
+      collection(db, WORKSPACE_PLAN_COL),
+      where('workspaceId', '==', WORKSPACE_ID),
+      limit(2000),
+    );
+    const snap = await getDocs(q);
+    return snap.size;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, WORKSPACE_PLAN_COL);
   }
 }
 
@@ -946,6 +1000,101 @@ export async function updateWorkspaceRowFields(
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, docPath);
   }
+}
+
+/**
+ * Atualização transacional com controle de concorrência otimista (OCC).
+ * Lê a versão autoritativa do documento no servidor antes de gravar:
+ * se outro usuário alterou ou excluiu o registro desde a leitura base,
+ * aborta sem sobrescrever e lança `RowConflictError` com o diff exato.
+ */
+export async function updateWorkspaceRowWithConflictCheck(params: {
+  userEmail: string;
+  rowId: string;
+  patch: Partial<PlanRowFields>;
+  baseFields: Partial<PlanRowFields>;
+  expectedUpdatedAtMs?: number;
+  forceOverwrite?: boolean;
+  rowOrder?: number;
+}): Promise<void> {
+  const docPath = `${WORKSPACE_PLAN_COL}/${params.rowId}`;
+  const ref = doc(db, WORKSPACE_PLAN_COL, params.rowId);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(ref);
+      const serverRow = snap.exists()
+        ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
+        : null;
+
+      if (!params.forceOverwrite) {
+        const conflict = detectRowEditConflict({
+          rowId: params.rowId,
+          editorEmail: params.userEmail,
+          expectedUpdatedAtMs: params.expectedUpdatedAtMs,
+          baseFields: params.baseFields,
+          attemptedPatch: params.patch,
+          serverRow,
+        });
+        if (conflict) {
+          throw new RowConflictError(conflict);
+        }
+      } else if (!serverRow) {
+        throw new RowConflictError({
+          reason: 'deleted',
+          rowId: params.rowId,
+          rowLabel: params.rowId,
+          serverUpdatedByEmail: '',
+          serverUpdatedAtMs: Date.now(),
+          conflictFields: [],
+          attemptedPatch: params.patch,
+          serverRow: null,
+        });
+      }
+
+      tx.update(ref, buildWorkspaceUpdatePayload(params.userEmail, params.patch, params.rowOrder));
+    });
+  } catch (error) {
+    if (error instanceof RowConflictError) {
+      throw error;
+    }
+    handleFirestoreError(error, OperationType.UPDATE, docPath);
+  }
+}
+
+/**
+ * Verifica no servidor se algum registro de uma edição em massa foi alterado
+ * simultaneamente por outro usuário antes de efetuar o commit em lote.
+ */
+export async function detectBatchWorkspaceConflict(params: {
+  userEmail: string;
+  updates: Array<{
+    id: string;
+    patch: Partial<PlanRowFields>;
+    baseFields: Partial<PlanRowFields>;
+    expectedUpdatedAtMs?: number;
+  }>;
+}): Promise<RowEditConflict | null> {
+  const targets = params.updates.slice(0, 25);
+  const snaps = await Promise.all(
+    targets.map((u) => getDoc(doc(db, WORKSPACE_PLAN_COL, u.id))),
+  );
+  for (let i = 0; i < targets.length; i += 1) {
+    const target = targets[i];
+    const snap = snaps[i];
+    const serverRow = snap.exists()
+      ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
+      : null;
+    const conflict = detectRowEditConflict({
+      rowId: target.id,
+      editorEmail: params.userEmail,
+      expectedUpdatedAtMs: target.expectedUpdatedAtMs,
+      baseFields: target.baseFields,
+      attemptedPatch: target.patch,
+      serverRow,
+    });
+    if (conflict) return conflict;
+  }
+  return null;
 }
 
 export async function deleteWorkspaceRow(rowId: string): Promise<void> {
@@ -1008,6 +1157,40 @@ export async function batchDeleteWorkspaceRows(rowIds: string[]): Promise<void> 
       handleFirestoreError(error, OperationType.DELETE, WORKSPACE_PLAN_COL);
     }
   }
+}
+
+export function subscribeWorkspaceProducts(
+  onData: (snapshot: {
+    products: ProductCatalogEntry[];
+    fromCache: boolean;
+    hasPendingWrites: boolean;
+  }) => void,
+  onError: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, WORKSPACE_PRODUCTS_COL),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(200),
+  );
+  return onSnapshot(
+    q,
+    { includeMetadataChanges: true },
+    (snap) => {
+      const products = snap.docs
+        .map((d) => normalizeProductEntry({ ...d.data(), id: d.id }, d.id))
+        .filter((item): item is ProductCatalogEntry => Boolean(item))
+        .sort((a, b) => a.name.localeCompare(b.name, 'pt-BR'));
+      onData({
+        products,
+        fromCache: snap.metadata.fromCache,
+        hasPendingWrites: snap.metadata.hasPendingWrites,
+      });
+    },
+    (error) => {
+      console.error('Workspace products listener error:', error);
+      onError(error);
+    },
+  );
 }
 
 export async function fetchWorkspaceProducts(): Promise<ProductCatalogEntry[]> {
@@ -1127,6 +1310,44 @@ export async function deleteWorkspaceProduct(productId: string): Promise<void> {
   }
 }
 
+export function subscribeWorkspaceSapImportHistory(
+  onData: (records: SapImportHistoryRecord[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, WORKSPACE_SAP_PI_COL),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const records = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const ts = data.importedAt as Timestamp | undefined;
+          const ms = ts?.toMillis?.() ?? Date.now();
+          return normalizeSapHistoryEntry(
+            {
+              ...data,
+              id: d.id,
+              importedAtMs: ms,
+              importedAtIso: new Date(ms).toISOString(),
+            },
+            d.id,
+          );
+        })
+        .filter((item): item is SapImportHistoryRecord => Boolean(item))
+        .sort((a, b) => b.importedAtMs - a.importedAtMs);
+      onData(records);
+    },
+    (error) => {
+      console.error('Workspace SAP PI history listener error:', error);
+      onError?.(error);
+    },
+  );
+}
+
 export async function fetchWorkspaceSapImportHistory(): Promise<SapImportHistoryRecord[]> {
   try {
     const q = query(
@@ -1209,6 +1430,44 @@ export async function applySapUpdatesAndAuditWorkspace(
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, WORKSPACE_SAP_PI_COL);
   }
+}
+
+export function subscribeWorkspaceSapPaImportHistory(
+  onData: (records: SapPaImportHistoryRecord[]) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  const q = query(
+    collection(db, WORKSPACE_SAP_PA_COL),
+    where('workspaceId', '==', WORKSPACE_ID),
+    limit(100),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const records = snap.docs
+        .map((d) => {
+          const data = d.data();
+          const ts = data.importedAt as Timestamp | undefined;
+          const ms = ts?.toMillis?.() ?? Date.now();
+          return normalizeSapPaHistoryEntry(
+            {
+              ...data,
+              id: d.id,
+              importedAtMs: ms,
+              importedAtIso: new Date(ms).toISOString(),
+            },
+            d.id,
+          );
+        })
+        .filter((item): item is SapPaImportHistoryRecord => Boolean(item))
+        .sort((a, b) => b.importedAtMs - a.importedAtMs);
+      onData(records);
+    },
+    (error) => {
+      console.error('Workspace SAP PA history listener error:', error);
+      onError?.(error);
+    },
+  );
 }
 
 export async function fetchWorkspaceSapPaImportHistory(): Promise<SapPaImportHistoryRecord[]> {

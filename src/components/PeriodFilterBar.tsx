@@ -1,4 +1,4 @@
-import { RotateCcw } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Loader2, RotateCcw, WifiOff } from 'lucide-react';
 import {
   getDayOptions,
   getPeriodDateFieldLabel,
@@ -8,6 +8,11 @@ import {
   type PeriodDateField,
   type PeriodFilter,
 } from '../utils/periodFilterLogic';
+import {
+  formatSyncTimestamp,
+  SYNC_STATUS_LABELS,
+  type SyncStatus,
+} from '../utils/syncLogic';
 
 interface PeriodFilterBarProps {
   filter: PeriodFilter;
@@ -19,8 +24,9 @@ interface PeriodFilterBarProps {
   totalRows: number;
   visibleRows: number;
   totalActiveFilterCount: number;
-  storageLabel: string;
-  isCloud: boolean;
+  syncStatus: SyncStatus;
+  syncErrorDetail?: string;
+  lastSyncedAtMs?: number | null;
   onChangeFilter: (next: PeriodFilter) => void;
   onClearAllFilters: () => void;
 }
@@ -35,8 +41,9 @@ export function PeriodFilterBar({
   totalRows,
   visibleRows,
   totalActiveFilterCount,
-  storageLabel,
-  isCloud,
+  syncStatus,
+  syncErrorDetail,
+  lastSyncedAtMs,
   onChangeFilter,
   onClearAllFilters,
 }: PeriodFilterBarProps) {
@@ -284,11 +291,44 @@ export function PeriodFilterBar({
             ·
           </span>
           <span className="hidden md:inline">36 colunas</span>
-          <span aria-hidden="true" className="hidden lg:inline text-slate-300">
+          <span aria-hidden="true" className="text-slate-300">
             ·
           </span>
-          <span className={`hidden lg:inline ${isCloud ? 'text-blue-800 font-medium' : ''}`}>
-            {storageLabel}
+          <span
+            data-testid="sync-status-indicator"
+            data-sync-status={syncStatus}
+            role="status"
+            aria-live="polite"
+            title={
+              syncStatus === 'error' && syncErrorDetail
+                ? syncErrorDetail
+                : syncStatus === 'synced' && lastSyncedAtMs
+                  ? `Confirmado na base centralizada em ${formatSyncTimestamp(lastSyncedAtMs)}`
+                  : SYNC_STATUS_LABELS[syncStatus]
+            }
+            className={`inline-flex items-center gap-1 font-medium whitespace-nowrap ${
+              syncStatus === 'synced'
+                ? 'text-emerald-700'
+                : syncStatus === 'saving'
+                  ? 'text-blue-700'
+                  : syncStatus === 'error'
+                    ? 'text-rose-700'
+                    : 'text-amber-700'
+            }`}
+          >
+            {syncStatus === 'saving' && (
+              <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" aria-hidden="true" />
+            )}
+            {syncStatus === 'synced' && (
+              <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            {syncStatus === 'error' && (
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            {syncStatus === 'offline' && (
+              <WifiOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+            )}
+            <span>{SYNC_STATUS_LABELS[syncStatus]}</span>
           </span>
         </div>
       </div>

@@ -67,20 +67,23 @@ import {
   batchDeleteWorkspaceRows,
   batchSeedWorkspaceProducts,
   batchUpsertWorkspaceRows,
+  countWorkspaceRowsOnServer,
   createWorkspaceRow,
   deleteWorkspaceProduct,
   deleteWorkspaceRow,
+  detectBatchWorkspaceConflict,
   fetchCloudProducts,
   fetchCloudRows,
-  fetchWorkspaceProducts,
-  fetchWorkspaceRows,
-  fetchWorkspaceSapImportHistory,
-  fetchWorkspaceSapPaImportHistory,
   loadColumnWidths,
   loadLocalRows,
+  RowConflictError,
   saveColumnWidths,
   saveWorkspaceProduct,
-  updateWorkspaceRowFields,
+  subscribeWorkspaceProducts,
+  subscribeWorkspaceRows,
+  subscribeWorkspaceSapImportHistory,
+  subscribeWorkspaceSapPaImportHistory,
+  updateWorkspaceRowWithConflictCheck,
 } from './services/planRepository';
 import { exportPlanToExcel } from './utils/excelIO';
 import {
@@ -117,6 +120,7 @@ import { PlanSpreadsheet } from './components/PlanSpreadsheet';
 import { ProductCatalogModal } from './components/ProductCatalogModal';
 import { SapImportModal } from './components/SapImportModal';
 import { SapPaImportModal } from './components/SapPaImportModal';
+import { SyncConflictModal } from './components/SyncConflictModal';
 import {
   applyPeriodFilter,
   countActivePeriodFilters,
@@ -135,6 +139,11 @@ import {
   applySapPaVolumeUpdatesToRows,
   buildSapPaImportHistoryRecord,
 } from './utils/sapPaImportLogic';
+import {
+  deriveSyncStatus,
+  validateMigrationRows,
+  type RowEditConflict,
+} from './utils/syncLogic';
 import type { BatchRowPatch } from './utils/spreadsheetGridLogic';
 
 interface UndoEntry {
@@ -167,7 +176,22 @@ export default function App() {
   const [toastMsg, setToastMsg] = useState('');
   const [pendingMigrationRows, setPendingMigrationRows] = useState<PlanRow[] | null>(null);
   const [pendingMigrationSource, setPendingMigrationSource] = useState<'legacy_cloud' | 'local'>('legacy_cloud');
+  const [migratingWorkspace, setMigratingWorkspace] = useState(false);
   const [savingCount, setSavingCount] = useState(0);
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true,
+  );
+  const [rowsServerConfirmed, setRowsServerConfirmed] = useState(false);
+  const [rowsHasPendingWrites, setRowsHasPendingWrites] = useState(false);
+  const [rowsFromCache, setRowsFromCache] = useState(false);
+  const [connectionLost, setConnectionLost] = useState(false);
+  const [saveErrorDetail, setSaveErrorDetail] = useState('');
+  const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
+  const [pendingConflict, setPendingConflict] = useState<{
+    conflict: RowEditConflict;
+    retryOverwrite: () => Promise<void>;
+  } | null>(null);
+  const [resolvingConflict, setResolvingConflict] = useState(false);
 
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>(DEFAULT_PERIOD_FILTER);
   const [globalSearch, setGlobalSearch] = useState('');
@@ -214,6 +238,33 @@ export default function App() {
     toastTimerRef.current = window.setTimeout(() => setToastMsg(''), 3200);
   }, []);
 
+  const syncStatus = useMemo(
+    () =>
+      deriveSyncStatus({
+        isOnline,
+        savingCount,
+        hasPendingWrites: rowsHasPendingWrites,
+        serverConfirmed: rowsServerConfirmed,
+        fromCache: rowsFromCache,
+        hasSaveError: Boolean(saveErrorDetail),
+        connectionLost,
+      }),
+    [
+      isOnline,
+      savingCount,
+      rowsHasPendingWrites,
+      rowsServerConfirmed,
+      rowsFromCache,
+      saveErrorDetail,
+      connectionLost,
+    ],
+  );
+
+  const migrationSummary = useMemo(
+    () => (pendingMigrationRows ? validateMigrationRows(pendingMigrationRows) : null),
+    [pendingMigrationRows],
+  );
+
   const clearSessionDataAndModals = useCallback(() => {
     setRows([]);
     rowsRef.current = [];
@@ -223,6 +274,13 @@ export default function App() {
     setSapPaImportHistory([]);
     setSelectedRowIds(new Set());
     setPendingMigrationRows(null);
+    setPendingConflict(null);
+    setRowsServerConfirmed(false);
+    setRowsHasPendingWrites(false);
+    setRowsFromCache(false);
+    setConnectionLost(false);
+    setSaveErrorDetail('');
+    setLastSyncedAtMs(null);
     undoStackRef.current = [];
     setShowBulkAddModal(false);
     setShowProductsModal(false);
@@ -244,6 +302,7 @@ export default function App() {
     setMixedOrderSourceId(null);
     setConfirmDeleteIds(null);
     setPendingProductSwitch(null);
+    setPendingConflict(null);
   }, []);
 
   const requirePermission = useCallback((allowed: boolean): boolean => {
@@ -273,6 +332,23 @@ export default function App() {
     },
     [user],
   );
+
+  // Track browser network connectivity for the sync status indicator
+  useEffect(() => {
+    const handleOnline = () => {
+      setIsOnline(true);
+      setConnectionLost(false);
+    };
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+    };
+  }, []);
 
   // Test Firestore connection once on mount
   useEffect(() => {
@@ -389,84 +465,136 @@ export default function App() {
     };
   }, [authReady, user, accessRetryNonce, clearSessionDataAndModals, closeWriteModals, notify]);
 
-  // Load shared workspace data ONLY after the user is authorized
+  // Real-time synchronization with centralized Firestore workspace (ONLY after authorization)
   useEffect(() => {
     if (accessStatus !== 'authorized' || !user) return;
     let cancelled = false;
+    let checkedMigrationOnce = false;
+    let seededProductsOnce = false;
     const activeUser = user;
 
-    async function loadWorkspaceData() {
-      setLoading(true);
-      setErrorBanner('');
-      setSelectedRowIds(new Set());
-      setPendingMigrationRows(null);
+    setLoading(true);
+    setErrorBanner('');
+    setSaveErrorDetail('');
+    setConnectionLost(false);
+    setRowsServerConfirmed(false);
+    setSelectedRowIds(new Set());
+    setPendingMigrationRows(null);
 
-      try {
-        const [wsRows, wsProducts, wsSapHistory, wsSapPaHistory] = await Promise.all([
-          fetchWorkspaceRows(),
-          fetchWorkspaceProducts(),
-          fetchWorkspaceSapImportHistory().catch(() => [] as SapImportHistoryRecord[]),
-          fetchWorkspaceSapPaImportHistory().catch(() => [] as SapPaImportHistoryRecord[]),
-        ]);
+    const unsubRows = subscribeWorkspaceRows(
+      ({ rows: liveRows, fromCache, hasPendingWrites }) => {
         if (cancelled) return;
+        setRows(liveRows);
+        rowsRef.current = liveRows;
+        setRowsFromCache(fromCache);
+        setRowsHasPendingWrites(hasPendingWrites);
+        setConnectionLost(false);
 
-        setRows(wsRows);
-        rowsRef.current = wsRows;
-        setSapImportHistory(wsSapHistory);
-        setSapPaImportHistory(wsSapPaHistory);
+        // Preserve filters and selection; prune only IDs that were deleted remotely
+        setSelectedRowIds((prev) => {
+          if (prev.size === 0) return prev;
+          const liveIdSet = new Set(liveRows.map((r) => r.id));
+          let changed = false;
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (liveIdSet.has(id)) next.add(id);
+            else changed = true;
+          }
+          return changed ? next : prev;
+        });
 
-        if (wsProducts.length > 0) {
-          setProducts(wsProducts);
-          productsRef.current = wsProducts;
-        } else {
-          const initialProducts = PRODUCT_CATALOG.map((p) => ({
-            ...p,
-            skuPaVariants: [...p.skuPaVariants],
-            sapAliases: p.sapAliases ? [...p.sapAliases] : [],
-          }));
-          if (permissionsRef.current.canManageProducts) {
-            try {
-              await batchSeedWorkspaceProducts(
-                activeUser.uid,
-                activeUser.email ?? '',
-                initialProducts,
-              );
-            } catch (seedErr) {
-              console.error('Product seed error:', seedErr);
-            }
-          }
-          if (!cancelled) {
-            setProducts(initialProducts);
-            productsRef.current = initialProducts;
-          }
+        if (!fromCache && !hasPendingWrites) {
+          setRowsServerConfirmed(true);
+          setLastSyncedAtMs(Date.now());
         }
 
-        // If shared workspace is empty and user can create rows, offer safe one-click migration
-        if (wsRows.length === 0 && permissionsRef.current.canCreateRows) {
-          const legacyCloudRows = await fetchCloudRows(activeUser.uid).catch(() => [] as PlanRow[]);
-          if (cancelled) return;
-          if (legacyCloudRows.length > 0) {
-            setPendingMigrationSource('legacy_cloud');
-            setPendingMigrationRows(legacyCloudRows);
-          } else {
+        setLoading(false);
+
+        if (liveRows.length > 0) {
+          setPendingMigrationRows(null);
+          checkedMigrationOnce = true;
+          return;
+        }
+
+        // Only offer safe explicit migration after confirming from server that shared workspace is empty
+        if (!fromCache && !hasPendingWrites && !checkedMigrationOnce && permissionsRef.current.canCreateRows) {
+          checkedMigrationOnce = true;
+          void (async () => {
+            const legacyCloudRows = await fetchCloudRows(activeUser.uid).catch(() => [] as PlanRow[]);
+            if (cancelled || rowsRef.current.length > 0) return;
+            if (legacyCloudRows.length > 0) {
+              setPendingMigrationSource('legacy_cloud');
+              setPendingMigrationRows(legacyCloudRows);
+              return;
+            }
             const local = loadLocalRows();
-            if (local.rows.length > 0) {
+            if (local.rows.length > 0 && rowsRef.current.length === 0) {
               setPendingMigrationSource('local');
               setPendingMigrationRows(local.rows);
             }
-          }
+          })();
         }
-      } catch (err) {
+      },
+      (err) => {
         if (cancelled) return;
-        setErrorBanner(formatFriendlyError(err, 'Erro ao carregar dados do plano na nuvem.'));
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
+        setLoading(false);
+        const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        if (msg.includes('unavailable') || msg.includes('offline') || msg.includes('network')) {
+          setConnectionLost(true);
+        } else {
+          setErrorBanner(formatFriendlyError(err, 'Erro ao sincronizar o plano na nuvem.'));
+        }
+      },
+    );
 
-    void loadWorkspaceData();
+    const unsubProducts = subscribeWorkspaceProducts(
+      ({ products: liveProducts, fromCache }) => {
+        if (cancelled) return;
+        if (liveProducts.length > 0) {
+          setProducts(liveProducts);
+          productsRef.current = liveProducts;
+          seededProductsOnce = true;
+          return;
+        }
+        const initialProducts = PRODUCT_CATALOG.map((p) => ({
+          ...p,
+          skuPaVariants: [...p.skuPaVariants],
+          sapAliases: p.sapAliases ? [...p.sapAliases] : [],
+        }));
+        setProducts(initialProducts);
+        productsRef.current = initialProducts;
+
+        if (!fromCache && !seededProductsOnce && permissionsRef.current.canManageProducts) {
+          seededProductsOnce = true;
+          void batchSeedWorkspaceProducts(
+            activeUser.uid,
+            activeUser.email ?? '',
+            initialProducts,
+          ).catch((seedErr) => {
+            console.error('Product seed error:', seedErr);
+          });
+        }
+      },
+      (err) => {
+        if (cancelled) return;
+        console.error('Workspace products sync error:', err);
+      },
+    );
+
+    const unsubSapPi = subscribeWorkspaceSapImportHistory((records) => {
+      if (!cancelled) setSapImportHistory(records);
+    });
+
+    const unsubSapPa = subscribeWorkspaceSapPaImportHistory((records) => {
+      if (!cancelled) setSapPaImportHistory(records);
+    });
+
     return () => {
       cancelled = true;
+      unsubRows();
+      unsubProducts();
+      unsubSapPi();
+      unsubSapPa();
     };
   }, [accessStatus, user?.uid]);
 
@@ -554,8 +682,10 @@ export default function App() {
     const newRow = createNewPlanRow(nextRowOrder);
     setRows((prev) => [...prev, newRow]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await createWorkspaceRow(user.uid, user.email ?? '', newRow);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_create',
         targetType: 'plan_row',
@@ -566,7 +696,9 @@ export default function App() {
       notify('Nova linha adicionada (Status PI/PA: Envase programado · Máquina: Quality).');
     } catch (err) {
       setRows((prev) => prev.filter((r) => r.id !== newRow.id));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao salvar nova linha na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao salvar nova linha na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -579,8 +711,10 @@ export default function App() {
     const createdIds = new Set(created.map((r) => r.id));
     setRows((prev) => [...prev, ...created]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', created, []);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_create',
         targetType: 'plan_row',
@@ -591,7 +725,9 @@ export default function App() {
       notify(`${created.length} linha(s) adicionada(s) em uma única operação.`);
     } catch (err) {
       setRows((prev) => prev.filter((r) => !createdIds.has(r.id)));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao adicionar linhas na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao adicionar linhas na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -609,8 +745,10 @@ export default function App() {
     const createdIds = new Set(created.map((r) => r.id));
     setRows((prev) => [...prev, ...created]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', created, []);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'mixed_order_create',
         targetType: 'plan_row',
@@ -623,7 +761,9 @@ export default function App() {
       );
     } catch (err) {
       setRows((prev) => prev.filter((r) => !createdIds.has(r.id)));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao salvar destinos da ordem mista na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao salvar destinos da ordem mista na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -646,6 +786,8 @@ export default function App() {
     ) => {
       if (!requirePermission(permissionsRef.current.canEditCells) || !user) return;
       const targetRow = rowsRef.current.find((r) => r.id === rowId);
+      const baseFields: Partial<PlanRowFields> = targetRow ? extractFields(targetRow) : {};
+      const expectedUpdatedAtMs = targetRow?.updatedAtMs;
       const patch: Partial<PlanRowFields> = targetRow
         ? computeCellUpdatePatch(targetRow, key, value, productsRef.current, options)
         : { [key]: normalizeCellString(value, key) };
@@ -656,23 +798,29 @@ export default function App() {
             prevPatch[k] = targetRow[k] ?? '';
           }
         }
-        if (Object.keys(prevPatch).length > 0) {
-          pushUndoEntry('edição de célula', [{ id: rowId, prevPatch }]);
-        }
+        if (Object.keys(prevPatch).length === 0) return;
+        pushUndoEntry('edição de célula', [{ id: rowId, prevPatch }]);
       }
-      const now = Date.now();
+      const userEmail = user.email ?? '';
+      const colLabel = PLAN_COLUMNS.find((c) => c.key === key)?.label ?? key;
+      const rowLabel = targetRow?.ordemPi || targetRow?.ordemPa || targetRow?.produto || rowId;
+
       setRows((prev) => {
-        const next = prev.map((r) =>
-          r.id === rowId ? { ...r, ...patch, updatedAtMs: now } : r,
-        );
+        const next = prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r));
         rowsRef.current = next;
         return next;
       });
       setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
       try {
-        await updateWorkspaceRowFields(user.email ?? '', rowId, patch);
-        const colLabel = PLAN_COLUMNS.find((c) => c.key === key)?.label ?? key;
-        const rowLabel = targetRow?.ordemPi || targetRow?.ordemPa || targetRow?.produto || rowId;
+        await updateWorkspaceRowWithConflictCheck({
+          userEmail,
+          rowId,
+          patch,
+          baseFields,
+          expectedUpdatedAtMs,
+        });
+        setLastSyncedAtMs(Date.now());
         logAudit({
           action: 'cell_edit',
           targetType: 'plan_row',
@@ -683,15 +831,68 @@ export default function App() {
           newValue: String(patch[key] ?? ''),
         });
       } catch (err) {
+        if (err instanceof RowConflictError) {
+          const { conflict } = err;
+          if (conflict.serverRow) {
+            const serverRow = conflict.serverRow;
+            setRows((prev) => {
+              const next = prev.map((r) => (r.id === rowId ? serverRow : r));
+              rowsRef.current = next;
+              return next;
+            });
+          } else {
+            setRows((prev) => {
+              const next = prev.filter((r) => r.id !== rowId);
+              rowsRef.current = next;
+              return next;
+            });
+          }
+          setPendingConflict({
+            conflict,
+            retryOverwrite: async () => {
+              setSavingCount((c) => c + 1);
+              setSaveErrorDetail('');
+              try {
+                await updateWorkspaceRowWithConflictCheck({
+                  userEmail,
+                  rowId,
+                  patch,
+                  baseFields,
+                  forceOverwrite: true,
+                });
+                setLastSyncedAtMs(Date.now());
+                logAudit({
+                  action: 'cell_edit',
+                  targetType: 'plan_row',
+                  targetId: rowId,
+                  targetLabel: `${rowLabel} · ${colLabel}`,
+                  summary: `Campo "${colLabel}" alterado (sobrescrita confirmada após conflito simultâneo).`,
+                  previousValue: String(conflict.serverRow?.[key] ?? prevPatch[key] ?? ''),
+                  newValue: String(patch[key] ?? ''),
+                });
+                notify('Sua alteração foi aplicada à base compartilhada.');
+              } catch (overwriteErr) {
+                const msg = formatFriendlyError(overwriteErr, 'Erro ao aplicar alteração na base.');
+                setSaveErrorDetail(msg);
+                setErrorBanner(msg);
+              } finally {
+                setSavingCount((c) => Math.max(0, c - 1));
+              }
+            },
+          });
+          return;
+        }
         if (Object.keys(prevPatch).length > 0) {
           setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...prevPatch } : r)));
         }
-        setErrorBanner(formatFriendlyError(err, 'Erro ao atualizar célula na nuvem.'));
+        const msg = formatFriendlyError(err, 'Erro ao atualizar célula na nuvem.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
       }
     },
-    [logAudit, pushUndoEntry, requirePermission, user],
+    [logAudit, notify, pushUndoEntry, requirePermission, user],
   );
 
   const handleApplyBatchPatches = useCallback(
@@ -702,6 +903,12 @@ export default function App() {
       const prevMap = new Map<string, Partial<PlanRowFields>>();
       const undoUpdates: { id: string; prevPatch: Partial<PlanRowFields> }[] = [];
       const cloudUpdates: { id: string; patch: Partial<PlanRowFields> }[] = [];
+      const conflictCandidates: Array<{
+        id: string;
+        patch: Partial<PlanRowFields>;
+        baseFields: Partial<PlanRowFields>;
+        expectedUpdatedAtMs?: number;
+      }> = [];
       const rowMap = new Map(rowsRef.current.map((r) => [r.id, r]));
 
       for (const item of patches) {
@@ -721,25 +928,84 @@ export default function App() {
           prevMap.set(item.rowId, prevPatch);
           undoUpdates.push({ id: item.rowId, prevPatch });
           cloudUpdates.push({ id: item.rowId, patch: cleanPatch });
+          conflictCandidates.push({
+            id: item.rowId,
+            patch: cleanPatch,
+            baseFields: extractFields(existing),
+            expectedUpdatedAtMs: existing.updatedAtMs,
+          });
         }
       }
 
       if (cloudUpdates.length === 0) return;
       pushUndoEntry(label, undoUpdates);
 
-      const now = Date.now();
+      const userEmail = user.email ?? '';
+      const commitBatch = async (isConflictOverride = false) => {
+        setSavingCount((c) => c + 1);
+        setSaveErrorDetail('');
+        try {
+          await batchUpsertWorkspaceRows(user.uid, userEmail, [], cloudUpdates);
+          setLastSyncedAtMs(Date.now());
+          logAudit({
+            action: 'batch_edit',
+            targetType: 'plan_row',
+            targetId: cloudUpdates[0].id,
+            targetLabel: `${cloudUpdates.length} linha(s)`,
+            summary: isConflictOverride
+              ? `Operação em massa: ${label} (${cloudUpdates.length} linha(s), sobrescrita confirmada após conflito).`
+              : `Operação em massa: ${label} (${cloudUpdates.length} linha(s)).`,
+          });
+          if (isConflictOverride) {
+            notify('Alteração em massa aplicada à base compartilhada.');
+          }
+        } catch (err) {
+          setRows((prev) =>
+            prev.map((r) => {
+              const p = prevMap.get(r.id);
+              return p ? { ...r, ...p } : r;
+            }),
+          );
+          const msg = formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.');
+          setSaveErrorDetail(msg);
+          setErrorBanner(msg);
+        } finally {
+          setSavingCount((c) => Math.max(0, c - 1));
+        }
+      };
+
       setRows((prev) => {
         const next = prev.map((r) => {
           const p = patchMap.get(r.id);
-          return p ? { ...r, ...p, updatedAtMs: now } : r;
+          return p ? { ...r, ...p } : r;
         });
         rowsRef.current = next;
         return next;
       });
 
       setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
       try {
-        await batchUpsertWorkspaceRows(user.uid, user.email ?? '', [], cloudUpdates);
+        const conflict = await detectBatchWorkspaceConflict({
+          userEmail,
+          updates: conflictCandidates,
+        });
+        if (conflict) {
+          setRows((prev) =>
+            prev.map((r) => {
+              if (conflict.serverRow && r.id === conflict.rowId) return conflict.serverRow;
+              const p = prevMap.get(r.id);
+              return p ? { ...r, ...p } : r;
+            }),
+          );
+          setPendingConflict({
+            conflict,
+            retryOverwrite: () => commitBatch(true),
+          });
+          return;
+        }
+        await batchUpsertWorkspaceRows(user.uid, userEmail, [], cloudUpdates);
+        setLastSyncedAtMs(Date.now());
         logAudit({
           action: 'batch_edit',
           targetType: 'plan_row',
@@ -754,12 +1020,14 @@ export default function App() {
             return p ? { ...r, ...p } : r;
           }),
         );
-        setErrorBanner(formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.'));
+        const msg = formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
       }
     },
-    [logAudit, pushUndoEntry, requirePermission, user],
+    [logAudit, notify, pushUndoEntry, requirePermission, user],
   );
 
   const handleUndo = useCallback(async () => {
@@ -772,20 +1040,21 @@ export default function App() {
 
     const revertMap = new Map(entry.updates.map((u) => [u.id, u.prevPatch]));
     const cloudUpdates = entry.updates.map((u) => ({ id: u.id, patch: u.prevPatch }));
-    const now = Date.now();
 
     setRows((prev) => {
       const next = prev.map((r) => {
         const p = revertMap.get(r.id);
-        return p ? { ...r, ...p, updatedAtMs: now } : r;
+        return p ? { ...r, ...p } : r;
       });
       rowsRef.current = next;
       return next;
     });
 
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', [], cloudUpdates);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'batch_edit',
         targetType: 'plan_row',
@@ -795,7 +1064,9 @@ export default function App() {
       });
       notify(`Desfeito: ${entry.label} (${entry.updates.length} linha(s) restaurada(s)).`);
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Erro ao desfazer alteração na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao desfazer alteração na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -827,7 +1098,18 @@ export default function App() {
     async (product: ProductCatalogEntry, isNew: boolean) => {
       if (!requirePermission(permissionsRef.current.canManageProducts) || !user) return;
       const previous = productsRef.current.find((p) => p.id === product.id);
-      await saveWorkspaceProduct(user.uid, user.email ?? '', product, isNew);
+      setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
+      try {
+        await saveWorkspaceProduct(user.uid, user.email ?? '', product, isNew);
+        setLastSyncedAtMs(Date.now());
+      } catch (err) {
+        const msg = formatFriendlyError(err, 'Erro ao salvar produto na base.');
+        setSaveErrorDetail(msg);
+        throw err;
+      } finally {
+        setSavingCount((c) => Math.max(0, c - 1));
+      }
       setProducts((prev) => {
         const next = isNew
           ? [...prev, product]
@@ -853,7 +1135,18 @@ export default function App() {
     async (productId: string) => {
       if (!requirePermission(permissionsRef.current.canManageProducts) || !user) return;
       const target = productsRef.current.find((p) => p.id === productId);
-      await deleteWorkspaceProduct(productId);
+      setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
+      try {
+        await deleteWorkspaceProduct(productId);
+        setLastSyncedAtMs(Date.now());
+      } catch (err) {
+        const msg = formatFriendlyError(err, 'Erro ao excluir produto da base.');
+        setSaveErrorDetail(msg);
+        throw err;
+      } finally {
+        setSavingCount((c) => Math.max(0, c - 1));
+      }
       setProducts((prev) => {
         const next = prev.filter((p) => p.id !== productId);
         productsRef.current = next;
@@ -880,8 +1173,10 @@ export default function App() {
     const dup = duplicateRow(source, nextRowOrder);
     setRows((prev) => [...prev, dup]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await createWorkspaceRow(user.uid, user.email ?? '', dup);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_duplicate',
         targetType: 'plan_row',
@@ -892,7 +1187,9 @@ export default function App() {
       notify('Linha duplicada (mesmos dados e zeros à esquerda preservados).');
     } catch (err) {
       setRows((prev) => prev.filter((r) => r.id !== dup.id));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao duplicar linha na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao duplicar linha na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -906,8 +1203,10 @@ export default function App() {
     const createdIds = new Set(created.map((r) => r.id));
     setRows((prev) => [...prev, ...created]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', created, []);
+      setLastSyncedAtMs(Date.now());
       setSelectedRowIds(new Set());
       logAudit({
         action: 'row_duplicate',
@@ -919,7 +1218,9 @@ export default function App() {
       notify(`${created.length} linha(s) duplicada(s).`);
     } catch (err) {
       setRows((prev) => prev.filter((r) => !createdIds.has(r.id)));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao duplicar linhas na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao duplicar linhas na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -938,8 +1239,10 @@ export default function App() {
     });
     setConfirmDeleteIds(null);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchDeleteWorkspaceRows(ids);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_delete',
         targetType: 'plan_row',
@@ -952,7 +1255,9 @@ export default function App() {
       notify(`${ids.length} linha(s) excluída(s).`);
     } catch (err) {
       setRows((prev) => [...prev, ...removedSnapshot].sort((a, b) => a.rowOrder - b.rowOrder));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao excluir linhas na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao excluir linhas na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -966,8 +1271,10 @@ export default function App() {
     if (!hasContent) {
       setRows((prev) => prev.filter((r) => r.id !== rowId));
       setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
       try {
         await deleteWorkspaceRow(rowId);
+        setLastSyncedAtMs(Date.now());
         logAudit({
           action: 'row_delete',
           targetType: 'plan_row',
@@ -977,7 +1284,9 @@ export default function App() {
         });
       } catch (err) {
         setRows((prev) => [...prev, row].sort((a, b) => a.rowOrder - b.rowOrder));
-        setErrorBanner(formatFriendlyError(err, 'Erro ao excluir linha na nuvem.'));
+        const msg = formatFriendlyError(err, 'Erro ao excluir linha na nuvem.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
       }
@@ -1002,6 +1311,12 @@ export default function App() {
   ) => {
     if (!requirePermission(permissionsRef.current.canPasteOrModify) || !user) return;
     const updates: { id: string; patch: Partial<PlanRowFields> }[] = [];
+    const conflictCandidates: Array<{
+      id: string;
+      patch: Partial<PlanRowFields>;
+      baseFields: Partial<PlanRowFields>;
+      expectedUpdatedAtMs?: number;
+    }> = [];
     const creates: PlanRow[] = [];
     const updateMap = new Map<string, Partial<PlanRowFields>>();
     let orderCursor = nextRowOrder;
@@ -1025,6 +1340,12 @@ export default function App() {
         if (Object.keys(patch).length > 0) {
           updates.push({ id: target.id, patch });
           updateMap.set(target.id, patch);
+          conflictCandidates.push({
+            id: target.id,
+            patch,
+            baseFields: before,
+            expectedUpdatedAtMs: target.updatedAtMs,
+          });
         }
       } else {
         const fields = createEmptyFields();
@@ -1041,18 +1362,61 @@ export default function App() {
     if (updates.length === 0 && creates.length === 0) return;
 
     const prevSnapshot = rowsRef.current;
+    const userEmail = user.email ?? '';
+
+    const commitPaste = async (isConflictOverride = false) => {
+      setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
+      try {
+        await batchUpsertWorkspaceRows(user.uid, userEmail, creates, updates);
+        setLastSyncedAtMs(Date.now());
+        logAudit({
+          action: 'batch_edit',
+          targetType: 'plan_row',
+          targetId: updates[0]?.id ?? creates[0]?.id ?? 'grid',
+          targetLabel: `${updates.length} atualizada(s), ${creates.length} criada(s)`,
+          summary: isConflictOverride
+            ? `Colagem em matriz (sobrescrita confirmada após conflito): ${updates.length} atualizada(s), ${creates.length} criada(s).`
+            : `Colagem em matriz: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`,
+        });
+        notify(`Colado: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`);
+      } catch (err) {
+        setRows(prevSnapshot);
+        const msg = formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
+      } finally {
+        setSavingCount((c) => Math.max(0, c - 1));
+      }
+    };
+
     setRows((prev) => {
-      const now = Date.now();
       const next = prev.map((r) => {
         const patch = updateMap.get(r.id);
-        return patch ? { ...r, ...patch, updatedAtMs: now } : r;
+        return patch ? { ...r, ...patch } : r;
       });
       return [...next, ...creates];
     });
 
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
-      await batchUpsertWorkspaceRows(user.uid, user.email ?? '', creates, updates);
+      if (conflictCandidates.length > 0) {
+        const conflict = await detectBatchWorkspaceConflict({
+          userEmail,
+          updates: conflictCandidates,
+        });
+        if (conflict) {
+          setRows(prevSnapshot);
+          setPendingConflict({
+            conflict,
+            retryOverwrite: () => commitPaste(true),
+          });
+          return;
+        }
+      }
+      await batchUpsertWorkspaceRows(user.uid, userEmail, creates, updates);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'batch_edit',
         targetType: 'plan_row',
@@ -1063,7 +1427,9 @@ export default function App() {
       notify(`Colado: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`);
     } catch (err) {
       setRows(prevSnapshot);
-      setErrorBanner(formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1091,17 +1457,21 @@ export default function App() {
     }
 
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', creates, updates);
+      setLastSyncedAtMs(Date.now());
+    } catch (err) {
+      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao salvar importação na base.'));
+      throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
 
     setRows((prev) => {
-      const now = Date.now();
       const next = prev.map((r) => {
         const merged = updateMap.get(r.id);
-        return merged ? { ...r, ...merged, updatedAtMs: now } : r;
+        return merged ? { ...r, ...merged } : r;
       });
       return [...next, ...creates];
     });
@@ -1136,8 +1506,13 @@ export default function App() {
     });
 
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await applySapUpdatesAndAuditWorkspace(user.uid, user.email ?? '', params.ops, record);
+      setLastSyncedAtMs(Date.now());
+    } catch (err) {
+      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao gravar atualização SAP PI na base.'));
+      throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1184,8 +1559,13 @@ export default function App() {
     });
 
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await applySapPaUpdatesAndAuditWorkspace(user.uid, user.email ?? '', params.ops, record);
+      setLastSyncedAtMs(Date.now());
+    } catch (err) {
+      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao gravar atualização SAP PA na base.'));
+      throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1221,8 +1601,10 @@ export default function App() {
     const demoIds = new Set(demo.map((r) => r.id));
     setRows((prev) => [...prev, ...demo]);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', demo, []);
+      setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_create',
         targetType: 'plan_row',
@@ -1233,7 +1615,9 @@ export default function App() {
       notify(`${demo.length} linhas de exemplo carregadas.`);
     } catch (err) {
       setRows((prev) => prev.filter((r) => !demoIds.has(r.id)));
-      setErrorBanner(formatFriendlyError(err, 'Erro ao gravar exemplos na nuvem.'));
+      const msg = formatFriendlyError(err, 'Erro ao gravar exemplos na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1241,35 +1625,64 @@ export default function App() {
 
   const handleMigrateLegacyToWorkspace = async () => {
     if (!requirePermission(permissionsRef.current.canCreateRows)) return;
-    if (!user || !pendingMigrationRows || pendingMigrationRows.length === 0) return;
+    if (!user || !pendingMigrationRows || pendingMigrationRows.length === 0 || migratingWorkspace) return;
+    setMigratingWorkspace(true);
     setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
     try {
-      const normalized = pendingMigrationRows.map((r, idx) =>
-        createEmptyRow(idx, extractFields(r), r.id),
-      );
+      // Safeguard: re-verify on the server that the centralized workspace is still empty
+      const existingServerCount = await countWorkspaceRowsOnServer();
+      if (existingServerCount > 0) {
+        setPendingMigrationRows(null);
+        notify(
+          `A base compartilhada já contém ${existingServerCount} registro(s). Migração cancelada para evitar sobrescrita.`,
+        );
+        return;
+      }
+
+      const seenIds = new Set<string>();
+      const normalized = pendingMigrationRows.map((r, idx) => {
+        const preferredId = seenIds.has(r.id) ? undefined : r.id;
+        const created = createEmptyRow(idx, extractFields(r), preferredId);
+        seenIds.add(created.id);
+        return created;
+      });
+
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', normalized, []);
+
       if (pendingMigrationSource === 'legacy_cloud' && permissionsRef.current.canManageProducts) {
         const legacyProducts = await fetchCloudProducts(user.uid).catch(() => [] as ProductCatalogEntry[]);
         if (legacyProducts.length > 0) {
           await batchSeedWorkspaceProducts(user.uid, user.email ?? '', legacyProducts);
-          setProducts(legacyProducts);
-          productsRef.current = legacyProducts;
         }
       }
-      setRows(normalized);
-      rowsRef.current = normalized;
+
+      // Confirm persisted count on server before finalizing migration (never deletes local backup)
+      const confirmedCount = await countWorkspaceRowsOnServer();
+      if (confirmedCount < normalized.length) {
+        throw new Error(
+          `Migração incompleta: ${confirmedCount} de ${normalized.length} linha(s) confirmadas no servidor. Os dados locais foram preservados.`,
+        );
+      }
+
+      setLastSyncedAtMs(Date.now());
       setPendingMigrationRows(null);
       logAudit({
         action: 'migration',
         targetType: 'workspace',
         targetId: 'main',
-        targetLabel: `${normalized.length} linha(s)`,
-        summary: `Migração de ${normalized.length} linha(s) para a base compartilhada.`,
+        targetLabel: `${confirmedCount} linha(s)`,
+        summary: `Migração validada para a base compartilhada (${confirmedCount} linha(s), 36 colunas preservadas).`,
       });
-      notify(`${normalized.length} linha(s) migrada(s) para a base compartilhada.`);
+      notify(
+        `Migração concluída e validada: ${confirmedCount} linha(s) e 36 colunas gravadas na base compartilhada.`,
+      );
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Falha ao migrar linhas para a base compartilhada.'));
+      const msg = formatFriendlyError(err, 'Falha ao migrar linhas para a base compartilhada.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
     } finally {
+      setMigratingWorkspace(false);
       setSavingCount((c) => Math.max(0, c - 1));
     }
   };
@@ -1533,30 +1946,38 @@ export default function App() {
       ) : (
         /* Painel principal autorizado */
         <>
-          {/* Migration prompt when shared workspace is empty and admin/planner has legacy rows */}
-          {pendingMigrationRows && permissions.canCreateRows && (
+          {/* Safe validated migration prompt when shared workspace is confirmed empty on server */}
+          {pendingMigrationRows && migrationSummary && permissions.canCreateRows && (
             <div className="px-4 py-2 bg-blue-50 border-b border-blue-200 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-900 shrink-0">
               <span>
-                A base compartilhada ainda não possui linhas. Deseja migrar as{' '}
-                <strong className="tabular-nums">{pendingMigrationRows.length}</strong> linha(s){' '}
+                A base compartilhada está vazia. Foram identificados{' '}
+                <strong className="tabular-nums">{migrationSummary.totalRows}</strong> registro(s) (
+                {migrationSummary.columnCount} colunas
+                {migrationSummary.distinctProducts > 0
+                  ? ` · ${migrationSummary.distinctProducts} produto(s)`
+                  : ''}
+                ){' '}
                 {pendingMigrationSource === 'legacy_cloud'
-                  ? 'salvas anteriormente na sua conta?'
-                  : 'salvas neste navegador?'}
+                  ? 'salvos anteriormente na sua conta.'
+                  : 'salvos localmente neste navegador.'}{' '}
+                Os dados originais são preservados durante a migração.
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  disabled={migratingWorkspace}
                   onClick={() => setPendingMigrationRows(null)}
-                  className="px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 rounded transition-colors cursor-pointer"
+                  className="px-2.5 py-1 text-xs font-medium text-blue-800 hover:bg-blue-100 disabled:opacity-60 rounded transition-colors cursor-pointer"
                 >
                   Agora não
                 </button>
                 <button
                   type="button"
+                  disabled={migratingWorkspace}
                   onClick={() => void handleMigrateLegacyToWorkspace()}
-                  className="px-3 py-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 rounded transition-colors cursor-pointer"
+                  className="px-3 py-1 text-xs font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-60 rounded transition-colors cursor-pointer"
                 >
-                  Migrar para base compartilhada
+                  {migratingWorkspace ? 'Migrando e validando...' : 'Migrar para base compartilhada'}
                 </button>
               </div>
             </div>
@@ -1758,8 +2179,9 @@ export default function App() {
               totalRows={rows.length}
               visibleRows={visibleRows.length}
               totalActiveFilterCount={activeFilterCount}
-              storageLabel={savingCount > 0 ? 'Salvando na nuvem...' : 'Salvo na nuvem'}
-              isCloud={true}
+              syncStatus={syncStatus}
+              syncErrorDetail={saveErrorDetail || errorBanner}
+              lastSyncedAtMs={lastSyncedAtMs}
               onChangeFilter={setPeriodFilter}
               onClearAllFilters={handleClearAllFilters}
             />
@@ -1975,6 +2397,25 @@ export default function App() {
             </div>
           </div>
         </div>
+      )}
+
+      {accessStatus === 'authorized' && pendingConflict && (
+        <SyncConflictModal
+          conflict={pendingConflict.conflict}
+          resolving={resolvingConflict}
+          onKeepServer={() => {
+            setPendingConflict(null);
+            notify('Versão mais recente da base compartilhada mantida.');
+          }}
+          onOverwriteWithLocal={() => {
+            const action = pendingConflict.retryOverwrite;
+            setResolvingConflict(true);
+            void action().finally(() => {
+              setResolvingConflict(false);
+              setPendingConflict(null);
+            });
+          }}
+        />
       )}
 
       {confirmDeleteIds && (
