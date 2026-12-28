@@ -32,7 +32,6 @@ import {
   type SortConfig,
 } from './types/plan';
 import {
-  BOOTSTRAP_ADMIN_EMAIL,
   PERMISSION_DENIED_MESSAGE,
   UNAUTHORIZED_ACCESS_MESSAGE,
   type AccessStatus,
@@ -52,6 +51,11 @@ import type {
 } from './types/sapPaImport';
 import {
   auth,
+  registerWithCorporateEmail,
+  reloadCurrentUserVerification,
+  resendVerificationEmail,
+  sendCorporatePasswordReset,
+  signInWithCorporateEmail,
   signInWithGoogle,
   signOutUser,
   testConnection,
@@ -89,6 +93,7 @@ import { exportPlanToExcel } from './utils/excelIO';
 import {
   formatRoleLabel,
   getRolePermissions,
+  isBootstrapAdminEmail,
   normalizeEmail,
 } from './utils/accessControlLogic';
 import {
@@ -113,6 +118,10 @@ import {
 } from './utils/planLogic';
 import { AccessManagementModal } from './components/AccessManagementModal';
 import { BulkAddRowsModal } from './components/BulkAddRowsModal';
+import {
+  CorporateLoginCard,
+  EmailVerificationCard,
+} from './components/CorporateLoginCard';
 import { ImportPasteModal } from './components/ImportPasteModal';
 import { MixedOrderModal } from './components/MixedOrderModal';
 import { PeriodFilterBar } from './components/PeriodFilterBar';
@@ -151,9 +160,55 @@ interface UndoEntry {
   updates: { id: string; prevPatch: Partial<PlanRowFields> }[];
 }
 
+function getFirebaseErrorCode(err: unknown): string {
+  if (typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
+    return (err as { code: string }).code;
+  }
+  return '';
+}
+
 function formatFriendlyError(err: unknown, fallback: string): string {
+  const code = getFirebaseErrorCode(err);
   const msg = err instanceof Error ? err.message : fallback;
-  const lower = msg.toLowerCase();
+  const lower = `${code} ${msg}`.toLowerCase();
+
+  if (lower.includes('auth/unauthorized-domain')) {
+    const currentHost =
+      typeof window !== 'undefined' && window.location?.hostname
+        ? window.location.hostname
+        : 'este domínio';
+    const projectId = auth.app.options.projectId ?? 'seu projeto Firebase';
+    return `O domínio "${currentHost}" ainda não está autorizado no Firebase Authentication. No Firebase Console (projeto ${projectId}), acesse Authentication → Settings → Domínios autorizados e adicione "${currentHost}".`;
+  }
+  if (lower.includes('auth/operation-not-allowed')) {
+    const projectId = auth.app.options.projectId ?? 'seu projeto Firebase';
+    return `O login por e-mail e senha ainda não foi ativado no Firebase. No Firebase Console (projeto ${projectId}), acesse Authentication → Sign-in method → Adicionar provedor → E-mail/senha e ative esta opção.`;
+  }
+  if (
+    lower.includes('auth/invalid-credential') ||
+    lower.includes('auth/wrong-password') ||
+    lower.includes('auth/user-not-found')
+  ) {
+    return 'E-mail ou senha inválidos. Se for seu primeiro acesso com e-mail corporativo, clique na aba "Primeiro acesso" para criar sua senha.';
+  }
+  if (lower.includes('auth/email-already-in-use')) {
+    return 'Este e-mail já possui senha cadastrada. Use a aba "Já tenho senha" ou clique em "Esqueci minha senha".';
+  }
+  if (lower.includes('auth/weak-password')) {
+    return 'Senha muito fraca. Escolha uma senha com pelo menos 6 caracteres.';
+  }
+  if (lower.includes('auth/invalid-email')) {
+    return 'Endereço de e-mail inválido. Verifique e tente novamente.';
+  }
+  if (lower.includes('auth/too-many-requests')) {
+    return 'Muitas tentativas seguidas. Aguarde alguns minutos e tente novamente.';
+  }
+  if (lower.includes('auth/popup-blocked')) {
+    return 'O navegador bloqueou a janela de login do Google. Permita pop-ups para este site e tente novamente.';
+  }
+  if (lower.includes('auth/network-request-failed')) {
+    return 'Não foi possível conectar ao serviço de autenticação. Verifique sua conexão com a internet e tente novamente.';
+  }
   if (lower.includes('permission') || lower.includes('insufficient')) {
     return PERMISSION_DENIED_MESSAGE;
   }
@@ -168,6 +223,9 @@ export default function App() {
   const [accessRetryNonce, setAccessRetryNonce] = useState(0);
   const [showAccessModal, setShowAccessModal] = useState(false);
   const [signingIn, setSigningIn] = useState(false);
+  const [checkingVerification, setCheckingVerification] = useState(false);
+  const [resendingVerification, setResendingVerification] = useState(false);
+  const [verificationStatusMsg, setVerificationStatusMsg] = useState('');
 
   const [rows, setRows] = useState<PlanRow[]>([]);
   const [products, setProducts] = useState<ProductCatalogEntry[]>([]);
@@ -380,10 +438,17 @@ export default function App() {
     }
 
     const email = user.email ? normalizeEmail(user.email) : '';
-    if (!email || !user.emailVerified) {
+    if (!email) {
       clearSessionDataAndModals();
       setCurrentAccess(null);
       setAccessStatus('unauthorized');
+      setLoading(false);
+      return;
+    }
+    if (!user.emailVerified) {
+      clearSessionDataAndModals();
+      setCurrentAccess(null);
+      setAccessStatus('unverified');
       setLoading(false);
       return;
     }
@@ -393,7 +458,7 @@ export default function App() {
 
     async function startAccessWatch() {
       try {
-        if (email === BOOTSTRAP_ADMIN_EMAIL) {
+        if (isBootstrapAdminEmail(email)) {
           await ensureBootstrapAdminRecord(user!.uid, email, user!.displayName ?? '');
         }
       } catch (err) {
@@ -1693,12 +1758,93 @@ export default function App() {
     try {
       await signInWithGoogle();
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Não foi possível concluir o login.';
-      if (!message.includes('popup-closed-by-user')) {
-        setErrorBanner(message);
+      const code = getFirebaseErrorCode(err);
+      const rawMsg = err instanceof Error ? err.message : '';
+      const isCancelled =
+        code === 'auth/popup-closed-by-user' ||
+        code === 'auth/cancelled-popup-request' ||
+        rawMsg.includes('popup-closed-by-user') ||
+        rawMsg.includes('cancelled-popup-request');
+      if (!isCancelled) {
+        setErrorBanner(formatFriendlyError(err, 'Não foi possível concluir o login.'));
       }
     } finally {
       setSigningIn(false);
+    }
+  };
+
+  const handleCorporateSignIn = async (email: string, password: string) => {
+    setErrorBanner('');
+    setVerificationStatusMsg('');
+    setSigningIn(true);
+    try {
+      await signInWithCorporateEmail(email, password);
+    } catch (err) {
+      setErrorBanner(formatFriendlyError(err, 'Não foi possível entrar com e-mail corporativo.'));
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleCorporateSignUp = async (email: string, password: string) => {
+    setErrorBanner('');
+    setVerificationStatusMsg('');
+    setSigningIn(true);
+    try {
+      await registerWithCorporateEmail(email, password);
+      setVerificationStatusMsg(
+        `Link de confirmação enviado para ${email}. Abra seu e-mail e clique no link para liberar o acesso.`,
+      );
+    } catch (err) {
+      setErrorBanner(formatFriendlyError(err, 'Não foi possível criar acesso com este e-mail.'));
+    } finally {
+      setSigningIn(false);
+    }
+  };
+
+  const handleCorporatePasswordReset = async (email: string) => {
+    setErrorBanner('');
+    try {
+      await sendCorporatePasswordReset(email);
+    } catch (err) {
+      setErrorBanner(formatFriendlyError(err, 'Não foi possível enviar o link de redefinição de senha.'));
+      throw err;
+    }
+  };
+
+  const handleCheckEmailVerified = async () => {
+    setErrorBanner('');
+    setCheckingVerification(true);
+    try {
+      const verified = await reloadCurrentUserVerification();
+      if (verified) {
+        setVerificationStatusMsg('');
+        setUser(auth.currentUser);
+        setAccessRetryNonce((n) => n + 1);
+      } else {
+        setVerificationStatusMsg(
+          'Ainda não identificamos a confirmação. Clique no link enviado ao seu e-mail corporativo e tente novamente.',
+        );
+      }
+    } catch (err) {
+      setErrorBanner(formatFriendlyError(err, 'Erro ao verificar confirmação do e-mail.'));
+    } finally {
+      setCheckingVerification(false);
+    }
+  };
+
+  const handleResendVerificationEmail = async () => {
+    setErrorBanner('');
+    setResendingVerification(true);
+    try {
+      await resendVerificationEmail();
+      setVerificationStatusMsg(
+        'Novo link de confirmação enviado. Verifique sua caixa de entrada e a pasta de spam.',
+      );
+    } catch (err) {
+      setErrorBanner(formatFriendlyError(err, 'Não foi possível reenviar o e-mail de confirmação.'));
+    } finally {
+      setResendingVerification(false);
     }
   };
 
@@ -1707,6 +1853,7 @@ export default function App() {
       await signOutUser();
       clearSessionDataAndModals();
       setCurrentAccess(null);
+      setVerificationStatusMsg('');
       setAccessStatus('unauthenticated');
       notify('Sessão encerrada.');
     } catch (err) {
@@ -1825,9 +1972,9 @@ export default function App() {
       {errorBanner && (
         <div
           role="alert"
-          className="px-4 py-2 bg-rose-50 border-b border-rose-200 flex items-center justify-between gap-3 text-xs text-rose-800 shrink-0"
+          className="px-4 py-2 bg-rose-50 border-b border-rose-200 flex items-start justify-between gap-3 text-xs text-rose-800 shrink-0"
         >
-          <span className="truncate">{errorBanner}</span>
+          <span className="break-words leading-relaxed">{errorBanner}</span>
           <button
             type="button"
             onClick={() => setErrorBanner('')}
@@ -1850,57 +1997,28 @@ export default function App() {
           </div>
         </main>
       ) : accessStatus === 'unauthenticated' ? (
-        /* Gate 2: Tela de autenticação obrigatória antes de exibir qualquer dado */
-        <main className="flex-1 flex items-center justify-center p-6">
-          <div className="w-full max-w-md bg-white border border-slate-200 rounded-lg shadow-sm overflow-hidden">
-            <div className="px-6 py-5 bg-[#0d2137] text-white">
-              <div className="flex items-center gap-2.5">
-                <ShieldCheck className="w-5 h-5 text-sky-300 shrink-0" />
-                <h2 className="font-display text-base font-bold tracking-tight">
-                  Acesso restrito ao painel
-                </h2>
-              </div>
-              <p className="mt-1.5 text-xs text-slate-300 leading-relaxed">
-                Faça login com sua conta Google corporativa para acessar o Gestão do Plano de Produção.
-              </p>
-            </div>
-            <div className="p-6 space-y-5">
-              <div className="space-y-2 text-xs text-slate-600 leading-relaxed">
-                <p>
-                  O acesso aos dados e operações do plano é controlado por e-mail autorizado com três perfis de permissão:
-                </p>
-                <div className="grid grid-cols-1 gap-1.5 pt-1 text-[11px] text-slate-700">
-                  <div className="flex items-center justify-between px-3 py-1.5 bg-slate-50 border border-slate-200 rounded">
-                    <span className="font-semibold text-[#0d2137]">Administrador</span>
-                    <span className="text-slate-500">Acesso completo e gestão de usuários</span>
-                  </div>
-                  <div className="flex items-center justify-between px-3 py-1.5 bg-slate-50 border border-slate-200 rounded">
-                    <span className="font-semibold text-[#0d2137]">Planejador</span>
-                    <span className="text-slate-500">Edição, importações Excel e SAP</span>
-                  </div>
-                  <div className="flex items-center justify-between px-3 py-1.5 bg-slate-50 border border-slate-200 rounded">
-                    <span className="font-semibold text-[#0d2137]">Visualizador</span>
-                    <span className="text-slate-500">Consulta, filtros e exportação</span>
-                  </div>
-                </div>
-              </div>
-
-              <button
-                type="button"
-                disabled={signingIn}
-                onClick={() => void handleSignIn()}
-                data-testid="login-google-button"
-                className="w-full h-10 inline-flex items-center justify-center gap-2 px-4 text-sm font-semibold text-white bg-[#0d2137] hover:bg-[#163252] disabled:opacity-60 rounded-md transition-colors cursor-pointer"
-              >
-                <LogIn className="w-4 h-4" />
-                {signingIn ? 'Conectando...' : 'Entrar com Google'}
-              </button>
-
-              <p className="text-[11px] text-slate-400 text-center leading-relaxed">
-                Apenas e-mails previamente autorizados pelo administrador podem visualizar o plano.
-              </p>
-            </div>
-          </div>
+        /* Gate 2: Tela de autenticação obrigatória (E-mail corporativo ou Google) antes de exibir qualquer dado */
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+          <CorporateLoginCard
+            signingIn={signingIn}
+            onGoogleSignIn={handleSignIn}
+            onCorporateSignIn={handleCorporateSignIn}
+            onCorporateSignUp={handleCorporateSignUp}
+            onResetPassword={handleCorporatePasswordReset}
+          />
+        </main>
+      ) : accessStatus === 'unverified' ? (
+        /* Gate 2.5: Confirmação obrigatória de propriedade do e-mail corporativo */
+        <main className="flex-1 flex items-center justify-center p-4 sm:p-6 overflow-y-auto">
+          <EmailVerificationCard
+            email={user?.email ?? ''}
+            checking={checkingVerification}
+            resending={resendingVerification}
+            statusMessage={verificationStatusMsg}
+            onCheckVerified={handleCheckEmailVerified}
+            onResendEmail={handleResendVerificationEmail}
+            onSignOut={handleSignOut}
+          />
         </main>
       ) : accessStatus === 'unauthorized' || accessStatus === 'inactive' ? (
         /* Gate 3: Usuário autenticado porém sem autorização ou inativo */

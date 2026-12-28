@@ -1,5 +1,14 @@
 import { initializeApp } from 'firebase/app';
-import { GoogleAuthProvider, getAuth, signInWithPopup, signOut } from 'firebase/auth';
+import {
+  GoogleAuthProvider,
+  createUserWithEmailAndPassword,
+  getAuth,
+  sendEmailVerification,
+  sendPasswordResetEmail,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  signOut,
+} from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 
@@ -73,6 +82,45 @@ export async function signInWithGoogle() {
   const provider = new GoogleAuthProvider();
   provider.setCustomParameters({ prompt: 'select_account' });
   return signInWithPopup(auth, provider);
+}
+
+export async function signInWithCorporateEmail(email: string, password: string) {
+  return signInWithEmailAndPassword(auth, email.trim().toLowerCase(), password);
+}
+
+export async function registerWithCorporateEmail(email: string, password: string) {
+  const credential = await createUserWithEmailAndPassword(
+    auth,
+    email.trim().toLowerCase(),
+    password,
+  );
+  if (credential.user && !credential.user.emailVerified) {
+    await sendEmailVerification(credential.user);
+  }
+  return credential;
+}
+
+export async function resendVerificationEmail(): Promise<void> {
+  if (!auth.currentUser) {
+    throw new Error('Nenhuma sessão ativa encontrada.');
+  }
+  await sendEmailVerification(auth.currentUser);
+}
+
+export async function sendCorporatePasswordReset(email: string): Promise<void> {
+  await sendPasswordResetEmail(auth, email.trim().toLowerCase());
+}
+
+export async function reloadCurrentUserVerification(): Promise<boolean> {
+  const current = auth.currentUser;
+  if (!current) return false;
+  await current.reload();
+  if (current.emailVerified) {
+    // Force refresh ID token so Firestore rules see email_verified == true immediately
+    await current.getIdToken(true);
+    return true;
+  }
+  return false;
 }
 
 export async function signOutUser() {

@@ -303,7 +303,7 @@ export function AccessManagementModal({
                 Gerenciar Acessos
               </h2>
               <p className="text-[11px] text-slate-300 leading-tight truncate">
-                Controle de permissões por e-mail Google e histórico de alterações
+                Controle de permissões por e-mail corporativo ou Google e histórico de alterações
               </p>
             </div>
           </div>

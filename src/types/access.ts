@@ -3,6 +3,7 @@ export type UserRole = 'admin' | 'planner' | 'viewer';
 export type AccessStatus =
   | 'loading'
   | 'unauthenticated'
+  | 'unverified'
   | 'unauthorized'
   | 'inactive'
   | 'authorized';
@@ -78,6 +79,10 @@ export interface RolePermissions {
 }
 
 export const BOOTSTRAP_ADMIN_EMAIL = 'viniicius.fernandes123@gmail.com';
+export const BOOTSTRAP_ADMIN_EMAILS = [
+  'viniicius.fernandes123@gmail.com',
+  'victorfernando.carvalhosilva@corteva.com',
+] as const;
 export const WORKSPACE_ID = 'main';
 
 export const PERMISSION_DENIED_MESSAGE =

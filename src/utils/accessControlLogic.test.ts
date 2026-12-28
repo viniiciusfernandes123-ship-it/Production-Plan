@@ -5,15 +5,24 @@ import {
   emailToDocId,
   filterAuthorizedUsers,
   getRolePermissions,
+  isBootstrapAdminEmail,
   isValidEmailAddress,
   normalizeEmail,
 } from './accessControlLogic';
 import type { AuthorizedUserRecord } from '../types/access';
 
 describe('accessControlLogic', () => {
-  it('normalizes and validates email addresses', () => {
+  it('normalizes and validates email addresses including corporate emails', () => {
     assert.equal(normalizeEmail('  User.Name@Company.COM  '), 'user.name@company.com');
     assert.equal(isValidEmailAddress('viniicius.fernandes123@gmail.com'), true);
+    assert.equal(isValidEmailAddress('victorfernando.carvalhosilva@corteva.com'), true);
+    assert.equal(isBootstrapAdminEmail('viniicius.fernandes123@gmail.com'), true);
+    assert.equal(isBootstrapAdminEmail('VictorFernando.CarvalhoSilva@Corteva.com '), true);
+    assert.equal(isBootstrapAdminEmail('outro@corteva.com'), false);
+    assert.equal(
+      emailToDocId('victorfernando.carvalhosilva@corteva.com'),
+      'victorfernando_dcarvalhosilva_acorteva_dcom',
+    );
     assert.equal(isValidEmailAddress('invalido'), false);
     assert.equal(isValidEmailAddress('a@b'), false);
     assert.equal(isValidEmailAddress(`${'a'.repeat(100)}@empresa.com`), false);

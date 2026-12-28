@@ -48,11 +48,15 @@ service cloud.firestore {
       return userData.active == true && userData.role in allowedRoles;
     }
 
+    function isBootstrapAdminEmail(email) {
+      return email in ['viniicius.fernandes123@gmail.com', 'victorfernando.carvalhosilva@corteva.com'];
+    }
+
     function callerHasRole(allowedRoles) {
       let path = /databases/$(database)/documents/authorizedUsers/$(callerDocId());
       let existsDoc = exists(path);
       return (existsDoc && hasActiveRole(path, allowedRoles))
-        || (!existsDoc && callerEmail() == 'viniicius.fernandes123@gmail.com');
+        || (!existsDoc && isBootstrapAdminEmail(callerEmail()));
     }
 
     function isActiveAdmin() {

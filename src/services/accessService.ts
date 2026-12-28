@@ -16,7 +16,6 @@ import {
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from '../lib/firebase';
 import {
-  BOOTSTRAP_ADMIN_EMAIL,
   WORKSPACE_ID,
   type AuditActionType,
   type AuditLogEntry,
@@ -27,6 +26,7 @@ import {
 import {
   emailToDocId,
   formatRoleLabel,
+  isBootstrapAdminEmail,
   isRoleValid,
   isValidEmailAddress,
   normalizeEmail,
@@ -137,7 +137,7 @@ export async function ensureBootstrapAdminRecord(
   displayName: string,
 ): Promise<void> {
   const email = normalizeEmail(userEmail);
-  if (email !== BOOTSTRAP_ADMIN_EMAIL) return;
+  if (!isBootstrapAdminEmail(email)) return;
   const docId = emailToDocId(email);
   const ref = doc(db, AUTHORIZED_USERS_COL, docId);
   try {

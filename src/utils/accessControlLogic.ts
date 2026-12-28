@@ -1,4 +1,5 @@
 import {
+  BOOTSTRAP_ADMIN_EMAILS,
   ROLE_LABELS,
   type AuthorizedUserRecord,
   type RolePermissions,
@@ -7,6 +8,11 @@ import {
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();
+}
+
+export function isBootstrapAdminEmail(email: string): boolean {
+  const normalized = normalizeEmail(email);
+  return (BOOTSTRAP_ADMIN_EMAILS as readonly string[]).includes(normalized);
 }
 
 /**
