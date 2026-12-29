@@ -423,13 +423,13 @@ export function validateCellPasteValue(
     return { ok: true, normalizedValue: matched };
   }
 
-  if (col.key === 'biorreator') {
+  if (col.key === 'biorreator' || col.key === 'biorreatorImpactadoPi') {
     const token = normalizeMatchToken(trimmed);
     const matched = BIORREATOR_OPTIONS.find((opt) => normalizeMatchToken(opt) === token);
     if (!matched) {
       return {
         ok: false,
-        error: `Biorreator inválido ("${trimmed}"). Opções: ${BIORREATOR_OPTIONS.join(', ')}.`,
+        error: `${col.label} inválido ("${trimmed}"). Opções: ${BIORREATOR_OPTIONS.join(', ')}.`,
       };
     }
     return { ok: true, normalizedValue: matched };

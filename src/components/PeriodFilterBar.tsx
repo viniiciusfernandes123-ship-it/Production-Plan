@@ -309,7 +309,7 @@ export function PeriodFilterBar({
           <span aria-hidden="true" className="hidden md:inline text-slate-300">
             ·
           </span>
-          <span className="hidden md:inline">36 colunas</span>
+          <span className="hidden md:inline">37 colunas</span>
           <span aria-hidden="true" className="text-slate-300">
             ·
           </span>

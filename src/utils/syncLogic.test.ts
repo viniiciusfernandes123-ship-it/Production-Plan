@@ -228,12 +228,12 @@ describe('syncLogic', () => {
     assert.equal(conflict.serverRow, null);
   });
 
-  it('validates migration rows and checks all 36 columns and duplicate IDs', () => {
+  it('validates migration rows and checks all 37 columns and duplicate IDs', () => {
     const r1 = createEmptyRow(0, { ordemPi: '101', produto: 'Produto A' }, 'same_id');
     const r2 = createEmptyRow(1, { ordemPa: '202', produto: 'Produto B' }, 'same_id');
     const summary = validateMigrationRows([r1, r2]);
     assert.equal(summary.totalRows, 2);
-    assert.equal(summary.columnCount, 36);
+    assert.equal(summary.columnCount, 37);
     assert.equal(summary.rowsWithOrdemPi, 1);
     assert.equal(summary.rowsWithOrdemPa, 1);
     assert.equal(summary.distinctProducts, 2);

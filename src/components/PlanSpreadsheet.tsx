@@ -28,6 +28,7 @@ import {
 } from '../types/plan';
 import {
   buildPiBatchGroups,
+  DECIMAL_PRESERVING_NUMBER_KEYS,
   findProductByName,
   formatCellValueForDisplay,
   formatRowsToTsv,
@@ -57,7 +58,7 @@ import { ColumnFilterPopover } from './ColumnFilterPopover';
 
 interface ActiveCell {
   rowId: string;
-  colIndex: number; // 0..35
+  colIndex: number; // 0..36
 }
 
 interface PlanSpreadsheetProps {
@@ -119,17 +120,17 @@ const PLAN_COLUMN_GROUPS: PlanHeaderGroupDef[] = [
   {
     id: 'loss_pi',
     label: 'Impactos e Desvios de PI',
-    colSpan: 4,
+    colSpan: 5,
     startIndex: 29,
-    endIndex: 32,
+    endIndex: 33,
     className: 'bg-[#FFEDD5] text-[#7C2D12] border-r-2 border-r-slate-300',
   },
   {
     id: 'loss_pa',
     label: 'Impactos e Desvios de PA',
     colSpan: 4,
-    startIndex: 33,
-    endIndex: 36,
+    startIndex: 34,
+    endIndex: 37,
     className: 'bg-[#FEE2E2] text-[#7F1D1D]',
   },
 ];
@@ -180,7 +181,7 @@ function getDatalistId(
 ): string | undefined {
   if (col.key === 'statusPi') return 'pcp-datalist-status-pi';
   if (col.key === 'statusPa') return 'pcp-datalist-status-pa';
-  if (col.key === 'biorreator') return 'pcp-datalist-biorreator';
+  if (col.key === 'biorreator' || col.key === 'biorreatorImpactadoPi') return 'pcp-datalist-biorreator';
   if (col.key === 'maquinaEnvase') return 'pcp-datalist-maquina-envase';
   if (col.key === 'tipoPerdaPi' || col.key === 'tipoPerdaPa') return 'pcp-datalist-tipo-perda';
   if (col.key === 'produto') return 'pcp-datalist-produtos';
@@ -1001,7 +1002,7 @@ export function PlanSpreadsheet({
                 <tr key={`skeleton-${rIdx}`} className="h-9">
                   <td className="sticky left-0 z-10 bg-white border-r border-slate-200" />
                   <td className="sticky left-[36px] z-10 bg-white border-r border-slate-200" />
-                  {PLAN_COLUMNS.slice(0, 36).map((col) => (
+                  {PLAN_COLUMNS.map((col) => (
                     <td key={col.key} className="border-r border-slate-200 px-2">
                       <div className="h-3.5 bg-slate-100 rounded animate-pulse" />
                     </td>
@@ -1023,7 +1024,7 @@ export function PlanSpreadsheet({
                       {allRows.length === 0
                         ? readOnly
                           ? 'Aguarde um planejador ou administrador incluir os registros do plano de produção.'
-                          : 'Adicione uma nova linha para começar a programar, importe sua planilha Excel com as 36 colunas ou carregue exemplos de referência.'
+                          : 'Adicione uma nova linha para começar a programar, importe sua planilha Excel com as 37 colunas ou carregue exemplos de referência.'
                         : 'Ajuste os filtros das colunas ou limpe a busca para visualizar os registros.'}
                     </p>
                     {allRows.length === 0 && !readOnly && (
@@ -1137,7 +1138,7 @@ export function PlanSpreadsheet({
                       </div>
                     </td>
 
-                    {/* 36 Editable Cells */}
+                    {/* 37 Editable Cells */}
                     {PLAN_COLUMNS.map((col, colIdx) => {
                       const coord: CellCoord = { rowIndex: rowIdx, colIndex: colIdx };
                       const isActive = activeCell?.rowId === row.id && activeCell.colIndex === colIdx;
@@ -1154,6 +1155,7 @@ export function PlanSpreadsheet({
                         isNonStandardStatus(col.key, rawValue);
                       const hasRoundedDiff =
                         col.kind === 'number' &&
+                        !DECIMAL_PRESERVING_NUMBER_KEYS.has(col.key) &&
                         rawValue !== '' &&
                         (rawValue.includes(',') || (rawValue.includes('.') && !/^\d{1,3}(\.\d{3})+$/.test(rawValue.trim())));
                       const cellTooltip = invalidInfo
@@ -1409,7 +1411,7 @@ export function PlanSpreadsheet({
                                     </option>
                                   )}
                               </select>
-                            ) : col.key === 'biorreator' ? (
+                            ) : col.key === 'biorreator' || col.key === 'biorreatorImpactadoPi' ? (
                               <select
                                 ref={editorSelectRef}
                                 value={draftValue}
@@ -1433,7 +1435,7 @@ export function PlanSpreadsheet({
                                     moveActiveCell(0, e.shiftKey ? -1 : 1);
                                   }
                                 }}
-                                aria-label={`Selecionar Biorreator da linha ${rowIdx + 1}`}
+                                aria-label={`Selecionar ${col.label} da linha ${rowIdx + 1}`}
                                 className="w-full h-9 px-1.5 bg-white text-xs text-slate-900 focus:outline-none cursor-pointer"
                               >
                                 <option value="">(Vazio)</option>
@@ -1554,6 +1556,7 @@ export function PlanSpreadsheet({
                               {!readOnly &&
                                 (col.key === 'produto' ||
                                   col.key === 'biorreator' ||
+                                  col.key === 'biorreatorImpactadoPi' ||
                                   col.key === 'statusPi' ||
                                   col.key === 'statusPa' ||
                                   (col.key === 'skuPa' &&
@@ -1632,8 +1635,8 @@ export function PlanSpreadsheet({
           {[
             { label: 'PI (1–14)', colIndex: 1 },
             { label: 'PA (15–28)', colIndex: 15 },
-            { label: 'Perdas PI (29–32)', colIndex: 29 },
-            { label: 'Perdas PA (33–36)', colIndex: 33 },
+            { label: 'Perdas PI (29–33)', colIndex: 29 },
+            { label: 'Perdas PA (34–37)', colIndex: 34 },
           ].map((sec, idx) => (
             <span key={sec.colIndex} className="inline-flex items-center gap-3">
               {idx > 0 && (

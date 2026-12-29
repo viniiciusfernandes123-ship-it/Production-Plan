@@ -32,12 +32,14 @@ import { ProductionEvolutionChart } from './ProductionEvolutionChart';
 import { QualityImpactsModal } from './QualityImpactsModal';
 import { ProductionProgressView } from './ProductionProgressView';
 import { AnnualProjectionModal } from './AnnualProjectionModal';
+import type { PiImpactRecord } from '../utils/piImpactLogic';
 
 type DashboardViewTab = DashboardMode | 'AVANCO';
 
 interface ProductionDashboardProps {
   rows: PlanRow[];
   products: ProductCatalogEntry[];
+  piImpacts?: PiImpactRecord[];
   lastSyncedAtMs: number | null;
   loading?: boolean;
   userUid?: string | null;
@@ -101,6 +103,7 @@ const BUCKET_STYLES: Record<
 export function ProductionDashboard({
   rows,
   products,
+  piImpacts = [],
   lastSyncedAtMs,
   loading = false,
   userUid = null,
@@ -151,7 +154,7 @@ export function ProductionDashboard({
 
   const filterOptions = useMemo(() => {
     if (!isAvancoTab) {
-      return getDashboardFilterOptions(rows, products, mode);
+      return getDashboardFilterOptions(rows, products, mode, piImpacts);
     }
     const piOpts = getDashboardFilterOptions(rows, products, 'PI');
     const paOpts = getDashboardFilterOptions(rows, products, 'PA');
@@ -162,19 +165,18 @@ export function ProductionDashboard({
       ...Object.keys(projectionStoreByYear),
     ]);
     const productsSet = new Set<string>([...piOpts.products, ...paOpts.products]);
-    const marketsSet = new Set<string>([...piOpts.markets, ...paOpts.markets]);
     return {
       years: Array.from(yearsSet).sort().reverse(),
       months: piOpts.months,
       weeks: piOpts.weeks,
       products: Array.from(productsSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
-      markets: Array.from(marketsSet).sort((a, b) => a.localeCompare(b, 'pt-BR')),
+      markets: [],
     };
-  }, [rows, products, mode, isAvancoTab, currentSystemYear, projectionStoreByYear]);
+  }, [rows, products, piImpacts, mode, isAvancoTab, currentSystemYear, projectionStoreByYear]);
 
   const metrics = useMemo(
-    () => computeDashboardMetrics(rows, products, mode, filters, todayIso),
-    [rows, products, mode, filters, todayIso],
+    () => computeDashboardMetrics(rows, products, mode, filters, todayIso, piImpacts),
+    [rows, products, piImpacts, mode, filters, todayIso],
   );
 
   const targetProgressYear = filters.year || currentSystemYear;
@@ -188,7 +190,7 @@ export function ProductionDashboard({
         filters: {
           year: filters.year,
           product: filters.product,
-          market: filters.market,
+          market: '',
         },
         projectionStore: activeYearProjection,
         cutoffMonthIndex: progressCutoffOverride,
@@ -199,7 +201,6 @@ export function ProductionDashboard({
       products,
       filters.year,
       filters.product,
-      filters.market,
       activeYearProjection,
       progressCutoffOverride,
       todayIso,
@@ -214,8 +215,8 @@ export function ProductionDashboard({
   const activeFilterCount = useMemo(
     () =>
       (isAvancoTab
-        ? [filters.year, filters.product, filters.market]
-        : [filters.year, filters.month, filters.week, filters.product, filters.market]
+        ? [filters.year, filters.product]
+        : [filters.year, filters.month, filters.week, filters.product]
       ).filter(Boolean).length,
     [filters, isAvancoTab],
   );
@@ -302,8 +303,8 @@ export function ProductionDashboard({
       <div className="flex-1 overflow-y-auto bg-[#F1F5F9]">
         <div className="max-w-[1380px] mx-auto px-4 sm:px-6 py-5 space-y-4">
           <div className="h-9 w-72 bg-slate-200 rounded-lg animate-pulse" />
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-            {Array.from({ length: 5 }).map((_, i) => (
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {Array.from({ length: 4 }).map((_, i) => (
               <div key={i} className="h-10 bg-white border border-slate-200 rounded-[10px] animate-pulse" />
             ))}
           </div>
@@ -386,7 +387,7 @@ export function ProductionDashboard({
 
         {/* Filter Bar */}
         <section
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 mb-[18px]"
+          className="grid grid-cols-2 sm:grid-cols-2 lg:grid-cols-4 gap-3 mb-[18px]"
           aria-label="Filtros do dashboard"
         >
           {/* Ano */}
@@ -490,33 +491,12 @@ export function ProductionDashboard({
                 aria-label="Filtrar por Produto"
                 value={filters.product}
                 onChange={(e) => setFilters((f) => ({ ...f, product: e.target.value }))}
-                className="appearance-none bg-transparent pr-5 text-right font-semibold text-[#0F172A] focus:outline-none cursor-pointer truncate max-w-[165px]"
+                className="appearance-none bg-transparent pr-5 text-right font-semibold text-[#0F172A] focus:outline-none cursor-pointer truncate max-w-[200px]"
               >
                 <option value="">Todos</option>
                 {filterOptions.products.map((p) => (
                   <option key={p} value={p}>
                     {p}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#64748B] pointer-events-none absolute right-0" />
-            </div>
-          </label>
-
-          {/* Mercado */}
-          <label className="relative bg-white border border-[#E2E8F0] rounded-[10px] px-3 py-2 flex items-center justify-between gap-2 text-[13px] hover:border-slate-300 transition-colors">
-            <span className="text-xs text-[#64748B] shrink-0">Mercado</span>
-            <div className="relative flex items-center min-w-0 flex-1 justify-end">
-              <select
-                aria-label="Filtrar por Mercado"
-                value={filters.market}
-                onChange={(e) => setFilters((f) => ({ ...f, market: e.target.value }))}
-                className="appearance-none bg-transparent pr-5 text-right font-semibold text-[#0F172A] focus:outline-none cursor-pointer truncate max-w-[155px]"
-              >
-                <option value="">Todos</option>
-                {filterOptions.markets.map((m) => (
-                  <option key={m} value={m}>
-                    {m}
                   </option>
                 ))}
               </select>
@@ -948,7 +928,7 @@ export function ProductionDashboard({
             <div
               className="grid grid-cols-2 bg-[#F8FAFC] p-0.5 rounded-lg border border-[#E2E8F0] mb-3.5"
               role="tablist"
-              aria-label="Métrica dos principais impactos"
+              aria-label="Métrica de principais impactos"
             >
               <button
                 type="button"

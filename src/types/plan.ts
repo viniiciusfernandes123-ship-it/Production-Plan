@@ -29,6 +29,7 @@ export type PlanFieldKey =
   | 'detalhesPlano'
   | 'perdaPiLitros'
   | 'perdaPiDoses'
+  | 'biorreatorImpactadoPi'
   | 'tipoPerdaPi'
   | 'comentariosPi'
   | 'perdaPaLitros'
@@ -42,7 +43,7 @@ export type PlanColumnKind = 'text' | 'code' | 'number' | 'date' | 'status' | 'l
 export type PlanColumnTone = 'pi' | 'pa' | 'loss_pi' | 'loss_pa';
 
 export interface PlanColumnDef {
-  index: number; // 1..36
+  index: number; // 1..37
   key: PlanFieldKey;
   label: string;
   kind: PlanColumnKind;
@@ -77,6 +78,16 @@ export const STATUS_PA_OPTIONS = [
 ];
 
 export const BIORREATOR_OPTIONS = [
+  'BIO-01 (100L)',
+  'BIO-02 (100L)',
+  'BIO-03 (100L)',
+  'BIO-04 (100L)',
+  'BIO-05 (100L)',
+  'BIO-06 (500L)',
+  'BIO-07 (500L)',
+  'BIO-08 (500L)',
+  'BIO-09 (500L)',
+  'BIO-10 (500L)',
   'BIO-11 (5000L)',
   'BIO-12 (5000L)',
   'BIO-13 (5000L)',
@@ -161,7 +172,7 @@ export const DOSE_TO_SH_CONVERSIONS: Partial<Record<PlanFieldKey, PlanFieldKey>>
 };
 
 /**
- * Exatamente as 36 colunas obrigatórias na sequência original especificada.
+ * Exatamente as 37 colunas obrigatórias na sequência oficial especificada.
  * Os valores de maxLength correspondem exatamente a firebase-blueprint.json e firestore.rules.
  */
 export const PLAN_COLUMNS: PlanColumnDef[] = [
@@ -195,12 +206,13 @@ export const PLAN_COLUMNS: PlanColumnDef[] = [
   { index: 28, key: 'detalhesPlano', label: 'Detalhes de plano', kind: 'longtext', tone: 'pa', defaultWidth: 230, maxLength: 2000, align: 'left' },
   { index: 29, key: 'perdaPiLitros', label: 'Volumes (Litros) (PI)', kind: 'number', tone: 'loss_pi', defaultWidth: 155, maxLength: 64, align: 'right' },
   { index: 30, key: 'perdaPiDoses', label: 'Volume (Doses) (PI)', kind: 'number', tone: 'loss_pi', defaultWidth: 150, maxLength: 64, align: 'right' },
-  { index: 31, key: 'tipoPerdaPi', label: 'Tipo de perda (PI)', kind: 'text', tone: 'loss_pi', defaultWidth: 170, maxLength: 160, align: 'left', suggestions: TIPO_PERDA_OPTIONS },
-  { index: 32, key: 'comentariosPi', label: 'Comentários (PI)', kind: 'longtext', tone: 'loss_pi', defaultWidth: 220, maxLength: 2000, align: 'left' },
-  { index: 33, key: 'perdaPaLitros', label: 'Volumes (Litros) (PA)', kind: 'number', tone: 'loss_pa', defaultWidth: 155, maxLength: 64, align: 'right' },
-  { index: 34, key: 'perdaPaDoses', label: 'Volume (Doses) (PA)', kind: 'number', tone: 'loss_pa', defaultWidth: 150, maxLength: 64, align: 'right' },
-  { index: 35, key: 'tipoPerdaPa', label: 'Tipo de perda (PA)', kind: 'text', tone: 'loss_pa', defaultWidth: 170, maxLength: 160, align: 'left', suggestions: TIPO_PERDA_OPTIONS },
-  { index: 36, key: 'comentariosPa', label: 'Comentários (PA)', kind: 'longtext', tone: 'loss_pa', defaultWidth: 220, maxLength: 2000, align: 'left' },
+  { index: 31, key: 'biorreatorImpactadoPi', label: 'Biorreator / Escala impactada', kind: 'text', tone: 'loss_pi', defaultWidth: 195, maxLength: 120, align: 'left' },
+  { index: 32, key: 'tipoPerdaPi', label: 'Tipo de perda (PI)', kind: 'text', tone: 'loss_pi', defaultWidth: 170, maxLength: 160, align: 'left', suggestions: TIPO_PERDA_OPTIONS },
+  { index: 33, key: 'comentariosPi', label: 'Comentários (PI)', kind: 'longtext', tone: 'loss_pi', defaultWidth: 220, maxLength: 2000, align: 'left' },
+  { index: 34, key: 'perdaPaLitros', label: 'Volumes (Litros) (PA)', kind: 'number', tone: 'loss_pa', defaultWidth: 155, maxLength: 64, align: 'right' },
+  { index: 35, key: 'perdaPaDoses', label: 'Volume (Doses) (PA)', kind: 'number', tone: 'loss_pa', defaultWidth: 150, maxLength: 64, align: 'right' },
+  { index: 36, key: 'tipoPerdaPa', label: 'Tipo de perda (PA)', kind: 'text', tone: 'loss_pa', defaultWidth: 170, maxLength: 160, align: 'left', suggestions: TIPO_PERDA_OPTIONS },
+  { index: 37, key: 'comentariosPa', label: 'Comentários (PA)', kind: 'longtext', tone: 'loss_pa', defaultWidth: 220, maxLength: 2000, align: 'left' },
 ];
 
 export const PLAN_COLUMN_KEYS: PlanFieldKey[] = PLAN_COLUMNS.map((c) => c.key);

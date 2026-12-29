@@ -46,7 +46,7 @@
     },
     "ProductionPlanRow": {
       "title": "ProductionPlanRow",
-      "description": "Linha operacional completa do plano de produção (36 colunas contínuas cobrindo PI, PA e registros de perdas/impactos). Campos de texto preservam zeros à esquerda.",
+      "description": "Linha operacional completa do plano de produção (37 colunas contínuas cobrindo PI, PA e registros de perdas/impactos). Campos de texto preservam zeros à esquerda.",
       "type": "object",
       "properties": {
         "ownerId": { "type": "string", "description": "UID do usuário criador do registro.", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -81,12 +81,13 @@
         "detalhesPlano": { "type": "string", "description": "28. Detalhes de plano", "maxLength": 2000 },
         "perdaPiLitros": { "type": "string", "description": "29. Volumes (Litros) (PI)", "maxLength": 64 },
         "perdaPiDoses": { "type": "string", "description": "30. Volume (Doses) (PI)", "maxLength": 64 },
-        "tipoPerdaPi": { "type": "string", "description": "31. Tipo de perda (PI)", "maxLength": 160 },
-        "comentariosPi": { "type": "string", "description": "32. Comentários (PI)", "maxLength": 2000 },
-        "perdaPaLitros": { "type": "string", "description": "33. Volumes (Litros) (PA)", "maxLength": 64 },
-        "perdaPaDoses": { "type": "string", "description": "34. Volume (Doses) (PA)", "maxLength": 64 },
-        "tipoPerdaPa": { "type": "string", "description": "35. Tipo de perda (PA)", "maxLength": 160 },
-        "comentariosPa": { "type": "string", "description": "36. Comentários (PA)", "maxLength": 2000 },
+        "biorreatorImpactadoPi": { "type": "string", "description": "31. Biorreator / Escala impactada", "maxLength": 120 },
+        "tipoPerdaPi": { "type": "string", "description": "32. Tipo de perda (PI)", "maxLength": 160 },
+        "comentariosPi": { "type": "string", "description": "33. Comentários (PI)", "maxLength": 2000 },
+        "perdaPaLitros": { "type": "string", "description": "34. Volumes (Litros) (PA)", "maxLength": 64 },
+        "perdaPaDoses": { "type": "string", "description": "35. Volume (Doses) (PA)", "maxLength": 64 },
+        "tipoPerdaPa": { "type": "string", "description": "36. Tipo de perda (PA)", "maxLength": 160 },
+        "comentariosPa": { "type": "string", "description": "37. Comentários (PA)", "maxLength": 2000 },
         "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação (imutável)." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na última atualização." }
       },
@@ -102,7 +103,7 @@
     },
     "WorkspacePlanRow": {
       "title": "WorkspacePlanRow",
-      "description": "Linha compartilhada do plano de produção (36 colunas) acessível conforme o perfil RBAC do usuário.",
+      "description": "Linha compartilhada do plano de produção (37 colunas) acessível conforme o perfil RBAC do usuário.",
       "type": "object",
       "properties": {
         "workspaceId": { "type": "string", "description": "Identificador fixo do workspace compartilhado (main).", "maxLength": 32 },
@@ -139,12 +140,13 @@
         "detalhesPlano": { "type": "string", "description": "28. Detalhes de plano", "maxLength": 2000 },
         "perdaPiLitros": { "type": "string", "description": "29. Volumes (Litros) (PI)", "maxLength": 64 },
         "perdaPiDoses": { "type": "string", "description": "30. Volume (Doses) (PI)", "maxLength": 64 },
-        "tipoPerdaPi": { "type": "string", "description": "31. Tipo de perda (PI)", "maxLength": 160 },
-        "comentariosPi": { "type": "string", "description": "32. Comentários (PI)", "maxLength": 2000 },
-        "perdaPaLitros": { "type": "string", "description": "33. Volumes (Litros) (PA)", "maxLength": 64 },
-        "perdaPaDoses": { "type": "string", "description": "34. Volume (Doses) (PA)", "maxLength": 64 },
-        "tipoPerdaPa": { "type": "string", "description": "35. Tipo de perda (PA)", "maxLength": 160 },
-        "comentariosPa": { "type": "string", "description": "36. Comentários (PA)", "maxLength": 2000 },
+        "biorreatorImpactadoPi": { "type": "string", "description": "31. Biorreator / Escala impactada", "maxLength": 120 },
+        "tipoPerdaPi": { "type": "string", "description": "32. Tipo de perda (PI)", "maxLength": 160 },
+        "comentariosPi": { "type": "string", "description": "33. Comentários (PI)", "maxLength": 2000 },
+        "perdaPaLitros": { "type": "string", "description": "34. Volumes (Litros) (PA)", "maxLength": 64 },
+        "perdaPaDoses": { "type": "string", "description": "35. Volume (Doses) (PA)", "maxLength": 64 },
+        "tipoPerdaPa": { "type": "string", "description": "36. Tipo de perda (PA)", "maxLength": 160 },
+        "comentariosPa": { "type": "string", "description": "37. Comentários (PA)", "maxLength": 2000 },
         "mixedOrderGroupId": { "type": "string", "description": "Identificador interno de vínculo de Ordem Mista (não exibido como coluna).", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
         "mixedOrderDestination": { "type": "string", "description": "Papel interno da linha na Ordem Mista (exportacao, nacional ou vazio).", "enum": ["", "exportacao", "nacional"] },
         "mixedOrderMarket": { "type": "string", "description": "Mercado interno da linha na Ordem Mista (PY, EU, BR ou vazio).", "enum": ["", "PY", "EU", "BR"] },
@@ -297,6 +299,34 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["workspaceId", "ownerId", "updatedByEmail", "year", "entriesJson", "createdAt", "updatedAt"]
+    },
+    "WorkspacePiImpact": {
+      "title": "WorkspacePiImpact",
+      "description": "Registro compartilhado da base de Impactos PI (Gestão de Dados) para escalas anteriores (100L/500L), Solução de Sacarose (3000L) e desvios em PI sem alterar o plano principal de doses.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByEmail": { "type": "string", "minLength": 5, "maxLength": 100 },
+        "dateIso": { "type": "string", "minLength": 10, "maxLength": 10, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" },
+        "biorreator": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "produto": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "associatedProduct": { "type": "string", "maxLength": 240 },
+        "volumeLitros": { "type": "number" },
+        "volumeDoses": { "type": "number" },
+        "tipoPerda": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["Reprovado", "Impactado"] },
+        "lotePi": { "type": "string", "maxLength": 120 },
+        "ordemPi": { "type": "string", "maxLength": 120 },
+        "comentarios": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId", "ownerId", "updatedByEmail", "dateIso", "biorreator", "produto",
+        "associatedProduct", "volumeLitros", "volumeDoses", "tipoPerda", "status",
+        "lotePi", "ordemPi", "comentarios", "createdAt", "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -327,6 +357,10 @@
     "/workspaceAnnualProjections/{projectionId}": {
       "schema": { "$ref": "#/entities/WorkspaceAnnualProjection" },
       "description": "Projeções anuais compartilhadas (Jan-Dez) por produto para Controle de Avanço (PI e PA)."
+    },
+    "/workspacePiImpacts/{impactId}": {
+      "schema": { "$ref": "#/entities/WorkspacePiImpact" },
+      "description": "Base compartilhada de Impactos PI (escalas anteriores 100L/500L, Solução de Sacarose 3000L e desvios avulsos de PI)."
     },
     "/users/{userId}/planRows/{rowId}": {
       "schema": { "$ref": "#/entities/ProductionPlanRow" },

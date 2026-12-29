@@ -22,6 +22,7 @@ import {
   type ProductSkuPaVariant,
   type SortConfig,
 } from '../types/plan';
+import { getSuggestedImpactVolumeLiters } from './piImpactLogic';
 
 export const EMPTY_FILTER_SENTINEL = '__EMPTY__';
 
@@ -104,7 +105,7 @@ export function createEmptyRow(rowOrder: number, overrides?: Partial<PlanRowFiel
 
 /**
  * Cria uma nova linha operacional seguindo a ordem de preenchimento definida:
- * 1. Todos os 36 campos
+ * 1. Todos os 37 campos
  * 2. Status PI = Envase programado
  * 3. Status PA = Envase programado
  * 4. Máquina de Envase = Quality
@@ -190,6 +191,7 @@ export function createMixedOrderRow(
     detalhesPlano: '',
     perdaPiLitros: '',
     perdaPiDoses: '',
+    biorreatorImpactadoPi: '',
     tipoPerdaPi: '',
     comentariosPi: '',
     perdaPaLitros: '',
@@ -434,13 +436,61 @@ export function formatIntegerWithThousandDots(raw: string): string {
 }
 
 /**
+ * Formata valores numéricos em litros (ex.: Perdas PI/PA) preservando até 2 casas decimais
+ * com separador de milhar por ponto e decimal por vírgula (ex.: 97,7 -> "97,7", 3847,7 -> "3.847,7", 1155 -> "1.155").
+ */
+export function formatDecimalWithThousandDots(raw: string): string {
+  const parsed = parseFlexibleDecimal(raw);
+  if (!parsed) return raw;
+
+  const rawBig = BigInt(parsed.digits);
+  if (rawBig === 0n) return '0';
+
+  if (parsed.scale === 0) {
+    const grouped = rawBig.toString().replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+    return `${parsed.negative ? '-' : ''}${grouped}`;
+  }
+
+  // Round to at most 2 decimal places using exact BigInt arithmetic
+  let scaledBig = rawBig;
+  let targetScale = parsed.scale;
+  if (parsed.scale > 2) {
+    const shift = 10n ** BigInt(parsed.scale - 2);
+    const q = rawBig / shift;
+    const rem = rawBig % shift;
+    scaledBig = rem * 2n >= shift ? q + 1n : q;
+    targetScale = 2;
+  }
+
+  if (scaledBig === 0n) return '0';
+  const padded = scaledBig.toString().padStart(targetScale + 1, '0');
+  const intStr = padded.slice(0, padded.length - targetScale).replace(/^0+/, '') || '0';
+  const fracStr = padded.slice(padded.length - targetScale).replace(/0+$/, '');
+  const groupedInt = intStr.replace(/\B(?=(\d{3})+(?!\d))/g, '.');
+  return `${parsed.negative ? '-' : ''}${groupedInt}${fracStr ? `,${fracStr}` : ''}`;
+}
+
+export const DECIMAL_PRESERVING_NUMBER_KEYS: ReadonlySet<PlanFieldKey> = new Set([
+  'perdaPiLitros',
+  'perdaPaLitros',
+]);
+
+/**
  * Formata um valor de célula apenas para exibição conforme o tipo da coluna.
  * Códigos (SKU, Ordem, Lote, Semana) permanecem intactos, sem separadores e com zeros à esquerda.
  */
-export function formatCellValueForDisplay(value: string, col: Pick<PlanColumnDef, 'kind'>): string {
+export function formatCellValueForDisplay(
+  value: string,
+  col: Pick<PlanColumnDef, 'kind'> & { key?: PlanFieldKey },
+): string {
   if (!value) return '';
   if (col.kind === 'date') return formatDateForDisplay(value);
-  if (col.kind === 'number') return formatIntegerWithThousandDots(value);
+  if (col.kind === 'number') {
+    if (col.key && DECIMAL_PRESERVING_NUMBER_KEYS.has(col.key)) {
+      return formatDecimalWithThousandDots(value);
+    }
+    return formatIntegerWithThousandDots(value);
+  }
   return value;
 }
 
@@ -454,15 +504,21 @@ export function normalizeHeaderName(raw: string): string {
     .replace(/\s+/g, ' ');
 }
 
-const NORMALIZED_LABEL_TO_KEY: Map<string, PlanFieldKey> = new Map(
-  PLAN_COLUMNS.flatMap((col) => {
+const NORMALIZED_LABEL_TO_KEY: Map<string, PlanFieldKey> = new Map([
+  ...PLAN_COLUMNS.flatMap((col) => {
     const entries: [string, PlanFieldKey][] = [
       [normalizeHeaderName(col.label), col.key],
       [normalizeHeaderName(col.key), col.key],
     ];
     return entries;
   }),
-);
+  ['biorreator / escala impactada', 'biorreatorImpactadoPi'],
+  ['biorreator/escala impactada', 'biorreatorImpactadoPi'],
+  ['biorreator escala impactada', 'biorreatorImpactadoPi'],
+  ['escala impactada', 'biorreatorImpactadoPi'],
+  ['biorreator impactado (pi)', 'biorreatorImpactadoPi'],
+  ['biorreator impactado pi', 'biorreatorImpactadoPi'],
+]);
 
 export function resolveColumnKeyFromHeader(header: string): PlanFieldKey | null {
   const normalized = normalizeHeaderName(header);
@@ -1108,8 +1164,12 @@ export function mapMatrixToIncomingRows(
         }
       });
     } else {
+      const positionalCols =
+        startColIndex === 0 && rawCells.length === PLAN_COLUMNS.length - 1
+          ? PLAN_COLUMNS.filter((c) => c.key !== 'biorreatorImpactadoPi')
+          : PLAN_COLUMNS;
       rawCells.forEach((cellVal, idx) => {
-        const col = PLAN_COLUMNS[startColIndex + idx];
+        const col = positionalCols[startColIndex + idx];
         if (col) {
           obj[col.key] = normalizeCellString(cellVal, col.key);
         }
@@ -1367,6 +1427,40 @@ export function computeCellUpdatePatch(
         }
       }
     }
+
+    // Se já houver "Biorreator / Escala impactada" preenchido, recalcular sugestão automática de Volumes (Litros) (PI)
+    // apenas se o campo estiver vazio ou igual à sugestão anterior (preservando edições manuais)
+    if (!isBlank(row.biorreatorImpactadoPi)) {
+      const prevSuggestedVal = getSuggestedImpactVolumeLiters(row.biorreatorImpactadoPi, row.produto);
+      const nextSuggestedVal = getSuggestedImpactVolumeLiters(row.biorreatorImpactadoPi, cleaned);
+      const prevSuggestedStr = prevSuggestedVal !== null ? formatConversionNumber(prevSuggestedVal) : '';
+      const nextSuggestedStr = nextSuggestedVal !== null ? formatConversionNumber(nextSuggestedVal) : '';
+      const curLitros = row.perdaPiLitros ?? '';
+      const litrosIsAuto = prevSuggestedStr !== '' && decimalsEqual(curLitros, prevSuggestedStr);
+      if ((isBlank(curLitros) || litrosIsAuto) && nextSuggestedStr !== '' && !decimalsEqual(curLitros, nextSuggestedStr)) {
+        patch.perdaPiLitros = normalizeCellString(nextSuggestedStr, 'perdaPiLitros');
+      }
+    }
+
+    return patch;
+  }
+
+  if (key === 'biorreatorImpactadoPi') {
+    const prevSuggestedVal = getSuggestedImpactVolumeLiters(row.biorreatorImpactadoPi, row.produto);
+    const nextSuggestedVal = getSuggestedImpactVolumeLiters(cleaned, row.produto);
+    const prevSuggestedStr = prevSuggestedVal !== null ? formatConversionNumber(prevSuggestedVal) : '';
+    const nextSuggestedStr = nextSuggestedVal !== null ? formatConversionNumber(nextSuggestedVal) : '';
+    const currentLitros = row.perdaPiLitros ?? '';
+    const litrosIsAuto = prevSuggestedStr !== '' && decimalsEqual(currentLitros, prevSuggestedStr);
+
+    if (isBlank(cleaned)) {
+      if (litrosIsAuto) {
+        patch.perdaPiLitros = '';
+      }
+    } else if ((isBlank(currentLitros) || litrosIsAuto) && nextSuggestedStr !== '') {
+      patch.perdaPiLitros = normalizeCellString(nextSuggestedStr, 'perdaPiLitros');
+    }
+
     return patch;
   }
 

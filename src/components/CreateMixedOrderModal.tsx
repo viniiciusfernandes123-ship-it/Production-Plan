@@ -40,7 +40,9 @@ export function CreateMixedOrderModal({
 }: CreateMixedOrderModalProps) {
   const defaultProduct = products[0];
   const [produto, setProduto] = useState(defaultProduct?.name ?? '');
-  const [biorreator, setBiorreator] = useState(BIORREATOR_OPTIONS[0] ?? '');
+  const [biorreator, setBiorreator] = useState(
+    BIORREATOR_OPTIONS.includes('BIO-11 (5000L)') ? 'BIO-11 (5000L)' : (BIORREATOR_OPTIONS[0] ?? ''),
+  );
   const [dataEnvasePi, setDataEnvasePi] = useState(() => {
     const today = new Date();
     const yyyy = today.getFullYear();

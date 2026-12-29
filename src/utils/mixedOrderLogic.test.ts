@@ -38,8 +38,8 @@ test('1. Creates linked Mixed Order PY + BR with exact Exportação first, Nacio
     products: PRODUCT_CATALOG,
   });
 
-  // Always keeps exact 36 visible columns unchanged
-  assert.equal(PLAN_COLUMNS.length, 36);
+  // Always keeps exact 37 visible columns unchanged
+  assert.equal(PLAN_COLUMNS.length, 37);
 
   // Consecutive ordering: Exportação first, Nacional second
   assert.equal(exportRow.rowOrder, 10);

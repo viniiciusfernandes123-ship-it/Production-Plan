@@ -6,6 +6,12 @@ import {
   getPiBatchGroupKey,
   parseFlexibleNumber,
 } from './planLogic';
+import {
+  resolvePiImpactScaleTag,
+  shouldDisplayImpactPrimaryInLiters,
+  type PiImpactRecord,
+  type PiImpactScaleTag,
+} from './piImpactLogic';
 
 export type DashboardMode = 'PI' | 'PA';
 export type EvolutionGranularity = 'acumulado' | 'diario';
@@ -46,6 +52,7 @@ export interface DashboardKpis {
   aderenciaPct: number;
   reprovadosImpactadosDoses: number;
   reprovadosImpactadosLitros: number;
+  reprovadosImpactadosSemDosesLitros: number;
   reprovadosDoses: number;
   impactadosDoses: number;
   ocorrenciasCount: number;
@@ -158,12 +165,16 @@ export interface QualityImpactItem {
   rowIds: string[];
   lotLabel: string;
   produto: string;
+  associatedProduct?: string;
   lossCategory: string;
   description: string;
   volumeDoses: number;
   volumeLitros: number;
   bioreactor: string;
   tankCode: string;
+  scaleTag: PiImpactScaleTag;
+  displayPrimaryInLiters: boolean;
+  source: 'plan' | 'pi_impact';
   isContamination: boolean;
   kind: 'reprovado' | 'impactado';
   badgeLabel: 'Reprovado' | 'Impactado';
@@ -175,6 +186,8 @@ export interface QualityImpactItem {
 export interface ImpactRankingItem {
   key: string;
   label: string;
+  bioreactorFull?: string;
+  scaleTag?: PiImpactScaleTag;
   liters: number;
   occurrences: number;
 }
@@ -703,6 +716,7 @@ export function getDashboardFilterOptions(
   rows: PlanRow[],
   products: ProductCatalogEntry[],
   mode: DashboardMode,
+  piImpacts: PiImpactRecord[] = [],
 ): DashboardFilterOptions {
   const yearSet = new Set<string>();
   const monthSet = new Set<string>();
@@ -737,6 +751,22 @@ export function getDashboardFilterOptions(
     if (produto) productSet.add(produto);
 
     marketSet.add(resolveRowMarket(row, products));
+  }
+
+  if (mode === 'PI' && piImpacts.length > 0) {
+    for (const impact of piImpacts) {
+      const dateIso = toIsoDate(impact.dateIso);
+      if (dateIso) {
+        yearSet.add(dateIso.slice(0, 4));
+        monthSet.add(dateIso.slice(5, 7));
+        const wk = computeWeekNumExcel2(dateIso);
+        if (wk) weekSet.add(wk);
+      }
+      const prod = (impact.produto ?? '').trim();
+      if (prod) productSet.add(prod);
+      const assoc = (impact.associatedProduct ?? '').trim();
+      if (assoc) productSet.add(assoc);
+    }
   }
 
   const years = Array.from(yearSet).sort((a, b) => b.localeCompare(a));
@@ -1017,6 +1047,7 @@ export function computeDashboardMetrics(
   mode: DashboardMode,
   filters: DashboardFilters,
   referenceDateIso: string = getTodayIsoLocal(),
+  piImpacts: PiImpactRecord[] = [],
 ): DashboardMetrics {
   // Base rows filtered by Product, Market, and non-canceled status (mode-aware)
   const productMarketRows = rows.filter((row) => {
@@ -1057,10 +1088,64 @@ export function computeDashboardMetrics(
   let totalReprovadosDoses = 0;
   let totalImpactadosDoses = 0;
   let totalImpactsLitros = 0;
+  let totalImpactsSemDosesLitros = 0;
 
   const qualityItems: QualityImpactItem[] = [];
   const lossTypeMap = new Map<string, { label: string; liters: number; occurrences: number }>();
-  const tankMap = new Map<string, { label: string; liters: number; occurrences: number }>();
+  const tankMap = new Map<
+    string,
+    {
+      label: string;
+      bioreactorFull: string;
+      scaleTag: PiImpactScaleTag;
+      liters: number;
+      occurrences: number;
+    }
+  >();
+
+  const registerLossAndTank = (params: {
+    lossCategory: string;
+    volumeLitros: number;
+    isContamination: boolean;
+    tankCode: string;
+    bioreactorFull: string;
+    scaleTag: PiImpactScaleTag;
+  }) => {
+    const catKey = normalizeTextNoAccents(params.lossCategory);
+    const existingCat = lossTypeMap.get(catKey);
+    if (existingCat) {
+      existingCat.liters = Math.round((existingCat.liters + params.volumeLitros) * 100) / 100;
+      existingCat.occurrences += 1;
+    } else {
+      lossTypeMap.set(catKey, {
+        label: params.lossCategory,
+        liters: params.volumeLitros,
+        occurrences: 1,
+      });
+    }
+
+    if (params.isContamination && params.tankCode) {
+      const existingTank = tankMap.get(params.tankCode);
+      if (existingTank) {
+        existingTank.liters = Math.round((existingTank.liters + params.volumeLitros) * 100) / 100;
+        existingTank.occurrences += 1;
+        if (!existingTank.bioreactorFull && params.bioreactorFull) {
+          existingTank.bioreactorFull = params.bioreactorFull;
+        }
+        if (!existingTank.scaleTag && params.scaleTag) {
+          existingTank.scaleTag = params.scaleTag;
+        }
+      } else {
+        tankMap.set(params.tankCode, {
+          label: params.tankCode,
+          bioreactorFull: params.bioreactorFull || params.tankCode,
+          scaleTag: params.scaleTag,
+          liters: params.volumeLitros,
+          occurrences: 1,
+        });
+      }
+    }
+  };
 
   for (const [occurrenceKey, group] of occurrenceGroups.entries()) {
     const first = group[0];
@@ -1080,6 +1165,9 @@ export function computeDashboardMetrics(
     if (kind === 'reprovado') totalReprovadosDoses += volumeDoses;
     else totalImpactadosDoses += volumeDoses;
     totalImpactsLitros = Math.round((totalImpactsLitros + volumeLitros) * 100) / 100;
+    if (mode === 'PI' && volumeDoses <= 0 && volumeLitros > 0) {
+      totalImpactsSemDosesLitros = Math.round((totalImpactsSemDosesLitros + volumeLitros) * 100) / 100;
+    }
 
     const allReplacement = group.every((g) => g.isReplacement);
 
@@ -1103,6 +1191,25 @@ export function computeDashboardMetrics(
     const lotCode = group.map((g) => g.lotCode).find(Boolean) ?? '';
     const plannedDateIso = group.map((g) => g.plannedDateIso).find(Boolean) ?? null;
 
+    const scaleTag: PiImpactScaleTag =
+      mode === 'PI'
+        ? resolvePiImpactScaleTag({
+            biorreator: bioreactor,
+            produto: first.produto,
+            volumeLitros,
+            volumeDoses,
+          })
+        : null;
+    const displayPrimaryInLiters =
+      mode === 'PI'
+        ? shouldDisplayImpactPrimaryInLiters({
+            biorreator: bioreactor,
+            produto: first.produto,
+            volumeLitros,
+            volumeDoses,
+          })
+        : false;
+
     qualityItems.push({
       occurrenceKey,
       rowIds: group.map((g) => g.row.id),
@@ -1118,6 +1225,9 @@ export function computeDashboardMetrics(
       volumeLitros,
       bioreactor,
       tankCode,
+      scaleTag,
+      displayPrimaryInLiters,
+      source: 'plan',
       isContamination,
       kind,
       badgeLabel: kind === 'reprovado' ? 'Reprovado' : 'Impactado',
@@ -1126,33 +1236,117 @@ export function computeDashboardMetrics(
       isReplacement: allReplacement,
     });
 
-    // Aggregate into Tipos de perda ranking
-    const catKey = normalizeTextNoAccents(lossCategory);
-    const existingCat = lossTypeMap.get(catKey);
-    if (existingCat) {
-      existingCat.liters = Math.round((existingCat.liters + volumeLitros) * 100) / 100;
-      existingCat.occurrences += 1;
-    } else {
-      lossTypeMap.set(catKey, {
-        label: lossCategory,
-        liters: volumeLitros,
-        occurrences: 1,
-      });
-    }
+    registerLossAndTank({
+      lossCategory,
+      volumeLitros,
+      isContamination,
+      tankCode,
+      bioreactorFull: bioreactor,
+      scaleTag,
+    });
+  }
 
-    // Aggregate into Tanques contaminados ranking (only actual contamination occurrences on a registered tank)
-    if (isContamination && tankCode) {
-      const existingTank = tankMap.get(tankCode);
-      if (existingTank) {
-        existingTank.liters = Math.round((existingTank.liters + volumeLitros) * 100) / 100;
-        existingTank.occurrences += 1;
-      } else {
-        tankMap.set(tankCode, {
-          label: tankCode,
-          liters: volumeLitros,
-          occurrences: 1,
-        });
+  // 1b. Merge standalone PI Impact records (escalas anteriores, Solução de Sacarose, etc.)
+  // STRICTLY in PI mode ONLY — never touches Planejado, Realizado, Volume a Produzir, Evolution, or Releases.
+  if (mode === 'PI' && piImpacts.length > 0) {
+    for (const impact of piImpacts) {
+      const dateIso = toIsoDate(impact.dateIso);
+      if (!matchesPeriodDate(dateIso, filters.year, filters.month)) continue;
+      const impactWeek = dateIso ? computeWeekNumExcel2(dateIso) : '';
+      if (!matchesWeekFilter(impactWeek, filters.week, true)) continue;
+
+      const prod = (impact.produto ?? '').trim() || 'Sem produto';
+      const assocProd = (impact.associatedProduct ?? '').trim();
+      if (filters.product) {
+        if (prod !== filters.product && assocProd !== filters.product) continue;
       }
+
+      const volumeLitros =
+        typeof impact.volumeLitros === 'number' && Number.isFinite(impact.volumeLitros) && impact.volumeLitros > 0
+          ? Math.round(impact.volumeLitros * 100) / 100
+          : 0;
+      const volumeDoses =
+        typeof impact.volumeDoses === 'number' && Number.isFinite(impact.volumeDoses) && impact.volumeDoses > 0
+          ? Math.round(impact.volumeDoses)
+          : 0;
+
+      if (volumeLitros <= 0 && volumeDoses <= 0) continue;
+
+      const kind: 'reprovado' | 'impactado' = impact.status === 'Reprovado' ? 'reprovado' : 'impactado';
+      if (kind === 'reprovado') totalReprovadosDoses += volumeDoses;
+      else totalImpactadosDoses += volumeDoses;
+      totalImpactsLitros = Math.round((totalImpactsLitros + volumeLitros) * 100) / 100;
+      if (volumeDoses <= 0 && volumeLitros > 0) {
+        totalImpactsSemDosesLitros = Math.round((totalImpactsSemDosesLitros + volumeLitros) * 100) / 100;
+      }
+
+      const lossTypeTrim = (impact.tipoPerda ?? '').trim();
+      const commentsTrim = (impact.comentarios ?? '').trim();
+      const lossNorm = normalizeTextNoAccents(lossTypeTrim);
+      const comNorm = normalizeTextNoAccents(commentsTrim);
+      const isContamination = lossNorm.includes('contamin') || comNorm.includes('contamin');
+
+      const lossCategory = resolveLossCategoryLabel(
+        lossTypeTrim ? [lossTypeTrim] : [],
+        kind === 'reprovado',
+        isContamination,
+      );
+
+      const bioreactor = (impact.biorreator ?? '').trim();
+      const tankCode = extractTankCode(bioreactor);
+      const lotCode = (impact.lotePi ?? '').trim() || (impact.ordemPi ?? '').trim();
+      const scaleTag = resolvePiImpactScaleTag({
+        biorreator: bioreactor,
+        produto: prod,
+        volumeLitros,
+        volumeDoses,
+      });
+      const displayPrimaryInLiters = shouldDisplayImpactPrimaryInLiters({
+        biorreator: bioreactor,
+        produto: prod,
+        volumeLitros,
+        volumeDoses,
+      });
+
+      const productDisplay = assocProd ? `${prod} (${assocProd})` : prod;
+      const lotLabel = lotCode ? `${lotCode} • ${productDisplay}` : productDisplay;
+      const descParts = [lossTypeTrim, commentsTrim].filter(Boolean);
+
+      qualityItems.push({
+        occurrenceKey: `pi_impact:${impact.id}`,
+        rowIds: [impact.id],
+        lotLabel,
+        produto: prod,
+        associatedProduct: assocProd || undefined,
+        lossCategory,
+        description:
+          descParts.join(' • ') ||
+          (kind === 'reprovado'
+            ? 'Reprovação registrada em Impactos PI'
+            : 'Impacto operacional registrado em Impactos PI'),
+        volumeDoses,
+        volumeLitros,
+        bioreactor,
+        tankCode,
+        scaleTag,
+        displayPrimaryInLiters,
+        source: 'pi_impact',
+        isContamination,
+        kind,
+        badgeLabel: kind === 'reprovado' ? 'Reprovado' : 'Impactado',
+        dateDisplay: dateIso ? formatIsoToDdMmYyyy(dateIso) : '—',
+        statusRaw: impact.status,
+        isReplacement: false,
+      });
+
+      registerLossAndTank({
+        lossCategory,
+        volumeLitros,
+        isContamination,
+        tankCode,
+        bioreactorFull: bioreactor,
+        scaleTag,
+      });
     }
   }
 
@@ -1172,6 +1366,8 @@ export function computeDashboardMetrics(
   const contaminatedTanks: ImpactRankingItem[] = Array.from(tankMap.entries()).map(([key, v]) => ({
     key,
     label: v.label,
+    bioreactorFull: v.bioreactorFull,
+    scaleTag: v.scaleTag,
     liters: v.liters,
     occurrences: v.occurrences,
   }));
@@ -1724,6 +1920,7 @@ export function computeDashboardMetrics(
       aderenciaPct,
       reprovadosImpactadosDoses,
       reprovadosImpactadosLitros: totalImpactsLitros,
+      reprovadosImpactadosSemDosesLitros: totalImpactsSemDosesLitros,
       reprovadosDoses: totalReprovadosDoses,
       impactadosDoses: totalImpactadosDoses,
       ocorrenciasCount: qualityItems.length,

@@ -12,6 +12,7 @@ import {
   isReplacementRow,
   resolveRowMarket,
 } from './productionDashboardLogic';
+import { SOLUCAO_SACAROSE_LABEL, type PiImpactRecord } from './piImpactLogic';
 
 function makeRow(id: string, overrides: Partial<PlanRow>): PlanRow {
   return {
@@ -812,5 +813,137 @@ describe('productionDashboardLogic', () => {
     assert.equal(rightEdge.planned.side, 'left');
     assert.ok(rightEdge.planned.x + rightEdge.planned.width <= 656);
     assert.ok(rightEdge.realized.y >= rightEdge.planned.y + rightEdge.planned.height + 5);
+  });
+
+  it('merges standalone PI impacts (prior scales & sucrose) in PI mode only without altering Planejado, Realizado, or Volume a Produzir', () => {
+    const rows: PlanRow[] = [
+      makeRow('plan_ok', {
+        produto: 'MASTERFIX L PREMIER (2000 ML)',
+        biorreator: 'BIO-11 (5000L)',
+        dataEnvasePi: '2026-05-10',
+        previsaoLiberacaoPa: '2026-05-20',
+        planoVolumePiDoses: '50027',
+        volumeRealizadoPiDoses: '40000',
+        statusPi: 'Liberado p/ Embalo',
+      }),
+      makeRow('plan_reprov', {
+        produto: 'MASTERFIX L PREMIER (2000 ML)',
+        biorreator: 'BIO-12 (5000L)',
+        lotePi: 'LOTE-5000',
+        dataEnvasePi: '2026-05-12',
+        previsaoLiberacaoPa: '2026-05-22',
+        planoVolumePiDoses: '50027',
+        volumeRealizadoPiDoses: '0',
+        perdaPiDoses: '50027',
+        perdaPiLitros: '3847.7',
+        tipoPerdaPi: 'Contaminação / Desvio CQ',
+        statusPi: 'Reprovado',
+      }),
+    ];
+
+    const standaloneImpacts: PiImpactRecord[] = [
+      {
+        id: 'imp_prior_100',
+        dateIso: '2026-05-14',
+        biorreator: 'BIO-04 (100L)',
+        produto: 'MASTERFIX L PREMIER (2000 ML)',
+        associatedProduct: '',
+        volumeLitros: 97.7,
+        volumeDoses: 0,
+        tipoPerda: 'Contaminação / Desvio CQ',
+        status: 'Impactado',
+        lotePi: '',
+        ordemPi: '',
+        comentarios: 'Desvio em inóculo 100L',
+      },
+      {
+        id: 'imp_sucrose_3000',
+        dateIso: '2026-05-15',
+        biorreator: 'BIO-15 (3000L)',
+        produto: SOLUCAO_SACAROSE_LABEL,
+        associatedProduct: 'MASTERFIX L PREMIER (2000 ML)',
+        volumeLitros: 1155,
+        volumeDoses: 0,
+        tipoPerda: 'Contaminação / Desvio CQ',
+        status: 'Reprovado',
+        lotePi: 'SAC-015',
+        ordemPi: '',
+        comentarios: 'Contaminação em tanque de sacarose',
+      },
+    ];
+
+    const basePi = computeDashboardMetrics(
+      rows,
+      PRODUCT_CATALOG,
+      'PI',
+      { ...DEFAULT_DASHBOARD_FILTERS, year: '2026', month: '05' },
+      '2026-05-20',
+      [],
+    );
+    const withImpactsPi = computeDashboardMetrics(
+      rows,
+      PRODUCT_CATALOG,
+      'PI',
+      { ...DEFAULT_DASHBOARD_FILTERS, year: '2026', month: '05' },
+      '2026-05-20',
+      standaloneImpacts,
+    );
+
+    // Core production KPIs and curves MUST remain 100% unchanged
+    assert.equal(withImpactsPi.kpis.planejado, basePi.kpis.planejado);
+    assert.equal(withImpactsPi.kpis.realizado, basePi.kpis.realizado);
+    assert.equal(withImpactsPi.kpis.volumeAProduzir, basePi.kpis.volumeAProduzir);
+    assert.deepEqual(withImpactsPi.dailyEvolution, basePi.dailyEvolution);
+    assert.deepEqual(withImpactsPi.annualEvolution, basePi.annualEvolution);
+    assert.deepEqual(withImpactsPi.upcomingReleases, basePi.upcomingReleases);
+
+    // Reprovados + Impactados KPIs reflect standalone liters + complement without doses
+    assert.equal(withImpactsPi.kpis.reprovadosImpactadosDoses, 50027);
+    assert.equal(withImpactsPi.kpis.reprovadosImpactadosLitros, 5100.4); // 3847.7 + 97.7 + 1155
+    assert.equal(withImpactsPi.kpis.reprovadosImpactadosSemDosesLitros, 1252.7); // 97.7 + 1155
+    assert.equal(formatPtBrLiters(withImpactsPi.kpis.reprovadosImpactadosSemDosesLitros), '1.252,7 L');
+
+    // Quality items carry full bioreactor, scaleTag, and displayPrimaryInLiters
+    assert.equal(withImpactsPi.principalImpacts.allItems.length, 3);
+    const priorItem = withImpactsPi.principalImpacts.allItems.find((i) => i.tankCode === 'BIO-04');
+    assert.ok(priorItem);
+    assert.equal(priorItem.bioreactor, 'BIO-04 (100L)');
+    assert.equal(priorItem.scaleTag, 'Escala anterior');
+    assert.equal(priorItem.displayPrimaryInLiters, true);
+    assert.equal(priorItem.volumeDoses, 0);
+
+    const sucroseItem = withImpactsPi.principalImpacts.allItems.find((i) => i.tankCode === 'BIO-15');
+    assert.ok(sucroseItem);
+    assert.equal(sucroseItem.bioreactor, 'BIO-15 (3000L)');
+    assert.equal(sucroseItem.scaleTag, 'Sacarose');
+    assert.equal(sucroseItem.displayPrimaryInLiters, true);
+    assert.equal(sucroseItem.associatedProduct, 'MASTERFIX L PREMIER (2000 ML)');
+
+    // PA mode MUST NOT include standalone PI impacts
+    const paMetrics = computeDashboardMetrics(
+      rows,
+      PRODUCT_CATALOG,
+      'PA',
+      { ...DEFAULT_DASHBOARD_FILTERS, year: '2026', month: '05' },
+      '2026-05-20',
+      standaloneImpacts,
+    );
+    assert.equal(paMetrics.principalImpacts.allItems.length, 0);
+    assert.equal(paMetrics.kpis.reprovadosImpactadosSemDosesLitros, 0);
+
+    // Filter options expose Solução de Sacarose in PI mode and product filter isolates it
+    const piFilterOpts = getDashboardFilterOptions(rows, PRODUCT_CATALOG, 'PI', standaloneImpacts);
+    assert.ok(piFilterOpts.products.includes(SOLUCAO_SACAROSE_LABEL));
+    const sucroseFiltered = computeDashboardMetrics(
+      rows,
+      PRODUCT_CATALOG,
+      'PI',
+      { ...DEFAULT_DASHBOARD_FILTERS, year: '2026', month: '05', product: SOLUCAO_SACAROSE_LABEL },
+      '2026-05-20',
+      standaloneImpacts,
+    );
+    assert.equal(sucroseFiltered.principalImpacts.allItems.length, 1);
+    assert.equal(sucroseFiltered.kpis.reprovadosImpactadosLitros, 1155);
+    assert.equal(sucroseFiltered.kpis.reprovadosImpactadosDoses, 0);
   });
 });

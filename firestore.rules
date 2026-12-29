@@ -303,6 +303,7 @@ service cloud.firestore {
     function validLossFields(d) {
       return d.perdaPiLitros is string && d.perdaPiLitros.size() <= 64
         && d.perdaPiDoses is string && d.perdaPiDoses.size() <= 64
+        && (!('biorreatorImpactadoPi' in d) || (d.biorreatorImpactadoPi is string && d.biorreatorImpactadoPi.size() <= 120))
         && d.tipoPerdaPi is string && d.tipoPerdaPi.size() <= 160
         && d.comentariosPi is string && d.comentariosPi.size() <= 2000
         && d.perdaPaLitros is string && d.perdaPaLitros.size() <= 64
@@ -331,7 +332,7 @@ service cloud.firestore {
         && (!changed.hasAny(['volumeRealizadoPiDoses', 'semanaPi', 'dataEnvasePi', 'ordemPi', 'lotePi', 'maquinaEnvase', 'statusPi']) || validPiGroupB(next))
         && (!changed.hasAny(['skuPa', 'shsRealizadosPi', 'planoDemandaPaDoses', 'planoVolumePaDoses', 'semanaPa', 'previsaoLiberacaoPa', 'dataRealizadoPa']) || validPaGroupA(next))
         && (!changed.hasAny(['ordemPa', 'lotePa', 'volumePaDoses', 'volumePaSh', 'volumePaL', 'statusPa', 'detalhesPlano']) || validPaGroupB(next))
-        && (!changed.hasAny(['perdaPiLitros', 'perdaPiDoses', 'tipoPerdaPi', 'comentariosPi', 'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa']) || validLossFields(next));
+        && (!changed.hasAny(['perdaPiLitros', 'perdaPiDoses', 'biorreatorImpactadoPi', 'tipoPerdaPi', 'comentariosPi', 'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa']) || validLossFields(next));
     }
 
     function planRowBaseValid(data) {
@@ -358,6 +359,19 @@ service cloud.firestore {
       ];
     }
 
+    function planRowAllowedKeys() {
+      return [
+        'ownerId', 'rowOrder', 'skuPi', 'biorreator', 'produto',
+        'planoDemandaPiDoses', 'planoDemandaPiSh', 'planoVolumePiDoses', 'planoVolumePiSache',
+        'volumeRealizadoPiDoses', 'semanaPi', 'dataEnvasePi', 'ordemPi', 'lotePi',
+        'maquinaEnvase', 'statusPi', 'skuPa', 'shsRealizadosPi', 'planoDemandaPaDoses',
+        'planoVolumePaDoses', 'semanaPa', 'previsaoLiberacaoPa', 'dataRealizadoPa',
+        'ordemPa', 'lotePa', 'volumePaDoses', 'volumePaSh', 'volumePaL', 'statusPa',
+        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'biorreatorImpactadoPi', 'tipoPerdaPi', 'comentariosPi',
+        'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa', 'createdAt', 'updatedAt'
+      ];
+    }
+
     function mutablePlanRowKeys() {
       return [
         'rowOrder', 'skuPi', 'biorreator', 'produto',
@@ -366,7 +380,7 @@ service cloud.firestore {
         'maquinaEnvase', 'statusPi', 'skuPa', 'shsRealizadosPi', 'planoDemandaPaDoses',
         'planoVolumePaDoses', 'semanaPa', 'previsaoLiberacaoPa', 'dataRealizadoPa',
         'ordemPa', 'lotePa', 'volumePaDoses', 'volumePaSh', 'volumePaL', 'statusPa',
-        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'tipoPerdaPi', 'comentariosPi',
+        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'biorreatorImpactadoPi', 'tipoPerdaPi', 'comentariosPi',
         'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa', 'updatedAt'
       ];
     }
@@ -392,7 +406,7 @@ service cloud.firestore {
         'maquinaEnvase', 'statusPi', 'skuPa', 'shsRealizadosPi', 'planoDemandaPaDoses',
         'planoVolumePaDoses', 'semanaPa', 'previsaoLiberacaoPa', 'dataRealizadoPa',
         'ordemPa', 'lotePa', 'volumePaDoses', 'volumePaSh', 'volumePaL', 'statusPa',
-        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'tipoPerdaPi', 'comentariosPi',
+        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'biorreatorImpactadoPi', 'tipoPerdaPi', 'comentariosPi',
         'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa',
         'mixedOrderGroupId', 'mixedOrderDestination', 'mixedOrderMarket', 'mixedOrderTotalPiDoses',
         'createdAt', 'updatedAt'
@@ -407,7 +421,7 @@ service cloud.firestore {
         'maquinaEnvase', 'statusPi', 'skuPa', 'shsRealizadosPi', 'planoDemandaPaDoses',
         'planoVolumePaDoses', 'semanaPa', 'previsaoLiberacaoPa', 'dataRealizadoPa',
         'ordemPa', 'lotePa', 'volumePaDoses', 'volumePaSh', 'volumePaL', 'statusPa',
-        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'tipoPerdaPi', 'comentariosPi',
+        'detalhesPlano', 'perdaPiLitros', 'perdaPiDoses', 'biorreatorImpactadoPi', 'tipoPerdaPi', 'comentariosPi',
         'perdaPaLitros', 'perdaPaDoses', 'tipoPerdaPa', 'comentariosPa',
         'mixedOrderGroupId', 'mixedOrderDestination', 'mixedOrderMarket', 'mixedOrderTotalPiDoses',
         'updatedAt'
@@ -456,7 +470,7 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
-    // /workspacePlanRows/{rowId} — Shared 36-Column Production Plan
+    // /workspacePlanRows/{rowId} — Shared 37-Column Production Plan
     // -------------------------------------------------------------------------
     match /workspacePlanRows/{rowId} {
       allow get: if isVerifiedUser()
@@ -736,12 +750,101 @@ service cloud.firestore {
     }
 
     // -------------------------------------------------------------------------
+    // /workspacePiImpacts/{impactId} — Base de Impactos PI (Escalas / Sacarose)
+    // -------------------------------------------------------------------------
+    function workspacePiImpactKeys() {
+      return [
+        'workspaceId', 'ownerId', 'updatedByEmail', 'dateIso', 'biorreator', 'produto',
+        'associatedProduct', 'volumeLitros', 'volumeDoses', 'tipoPerda', 'status',
+        'lotePi', 'ordemPi', 'comentarios', 'createdAt', 'updatedAt'
+      ];
+    }
+
+    function mutableWorkspacePiImpactKeys() {
+      return [
+        'updatedByEmail', 'dateIso', 'biorreator', 'produto', 'associatedProduct',
+        'volumeLitros', 'volumeDoses', 'tipoPerda', 'status', 'lotePi', 'ordemPi',
+        'comentarios', 'updatedAt'
+      ];
+    }
+
+    function isValidWorkspacePiImpact(data) {
+      let keys = data.keys();
+      return keys.hasAll(workspacePiImpactKeys())
+        && keys.hasOnly(workspacePiImpactKeys())
+        && data.workspaceId == 'main'
+        && data.ownerId is string
+        && isValidId(data.ownerId)
+        && isValidEmail(data.updatedByEmail)
+        && data.dateIso is string
+        && data.dateIso.size() == 10
+        && data.dateIso.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}$')
+        && data.biorreator is string
+        && data.biorreator.size() >= 1
+        && data.biorreator.size() <= 120
+        && data.produto is string
+        && data.produto.size() >= 1
+        && data.produto.size() <= 240
+        && isStr(data.associatedProduct, 240)
+        && data.volumeLitros is number
+        && data.volumeLitros >= 0
+        && data.volumeLitros <= 1000000
+        && data.volumeDoses is number
+        && data.volumeDoses >= 0
+        && data.volumeDoses <= 100000000
+        && isStr(data.tipoPerda, 160)
+        && data.status in ['Reprovado', 'Impactado']
+        && isStr(data.lotePi, 120)
+        && isStr(data.ordemPi, 120)
+        && isStr(data.comentarios, 2000)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /workspacePiImpacts/{impactId} {
+      allow get: if isVerifiedUser()
+        && isValidId(impactId)
+        && (resource == null || resource.data.workspaceId == 'main')
+        && callerHasRole(['admin', 'planner', 'viewer']);
+
+      allow list: if isVerifiedUser()
+        && resource.data.workspaceId == 'main'
+        && callerHasRole(['admin', 'planner', 'viewer']);
+
+      allow create: if isVerifiedUser()
+        && isValidId(impactId)
+        && isValidWorkspacePiImpact(incoming())
+        && incoming().ownerId == request.auth.uid
+        && incoming().updatedByEmail == callerEmail()
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && callerHasRole(['admin', 'planner']);
+
+      allow update: if isVerifiedUser()
+        && isValidId(impactId)
+        && isValidWorkspacePiImpact(incoming())
+        && existing().workspaceId == 'main'
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedByEmail == callerEmail()
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(mutableWorkspacePiImpactKeys())
+        && callerHasRole(['admin', 'planner']);
+
+      allow delete: if isVerifiedUser()
+        && isValidId(impactId)
+        && existing().workspaceId == 'main'
+        && callerHasRole(['admin', 'planner']);
+    }
+
+    // -------------------------------------------------------------------------
     // Legacy Per-User Collections (preserved strictly for safe data migration)
     // -------------------------------------------------------------------------
     function isValidPlanRow(data, userId) {
       let keys = data.keys();
       return keys.hasAll(planRowKeys())
-        && keys.hasOnly(planRowKeys())
+        && keys.hasOnly(planRowAllowedKeys())
         && data.ownerId == userId
         && data.ownerId == request.auth.uid
         && planRowBaseValid(data);

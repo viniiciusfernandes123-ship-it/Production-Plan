@@ -31,17 +31,27 @@ export function QualityImpactsModal({
   const filtered = useMemo(() => {
     const q = normalizeTextNoAccents(search);
     const catNorm = normalizeTextNoAccents(categoryFilter);
+    const tankNorm = normalizeTextNoAccents(tankFilter);
     return items.filter((item) => {
       if (kindFilter !== 'all' && item.kind !== kindFilter) return false;
       if (catNorm && normalizeTextNoAccents(item.lossCategory) !== catNorm) return false;
-      if (tankFilter && item.tankCode !== tankFilter) return false;
+      if (
+        tankNorm &&
+        normalizeTextNoAccents(item.tankCode) !== tankNorm &&
+        normalizeTextNoAccents(item.bioreactor) !== tankNorm
+      ) {
+        return false;
+      }
       if (!q) return true;
       return (
         normalizeTextNoAccents(item.lotLabel).includes(q) ||
         normalizeTextNoAccents(item.produto).includes(q) ||
+        normalizeTextNoAccents(item.associatedProduct ?? '').includes(q) ||
         normalizeTextNoAccents(item.lossCategory).includes(q) ||
         normalizeTextNoAccents(item.description).includes(q) ||
         normalizeTextNoAccents(item.tankCode).includes(q) ||
+        normalizeTextNoAccents(item.bioreactor).includes(q) ||
+        normalizeTextNoAccents(item.scaleTag ?? '').includes(q) ||
         item.dateDisplay.includes(q)
       );
     });
@@ -50,11 +60,15 @@ export function QualityImpactsModal({
   const totals = useMemo(() => {
     let doses = 0;
     let liters = 0;
+    let litersWithoutDoses = 0;
     for (const item of filtered) {
       doses += item.volumeDoses;
       liters = Math.round((liters + item.volumeLitros) * 100) / 100;
+      if (item.volumeDoses <= 0 && item.volumeLitros > 0) {
+        litersWithoutDoses = Math.round((litersWithoutDoses + item.volumeLitros) * 100) / 100;
+      }
     }
-    return { doses, liters };
+    return { doses, liters, litersWithoutDoses };
   }, [filtered]);
 
   return (
@@ -152,7 +166,7 @@ export function QualityImpactsModal({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar lote, tanque, produto ou motivo..."
+              placeholder="Buscar lote, tanque, motivo, produto..."
               className="w-full h-8 pl-8 pr-3 text-xs bg-white border border-slate-300 rounded-lg text-slate-800 placeholder:text-slate-400 focus:outline-none focus:border-blue-500"
             />
           </div>
@@ -186,7 +200,7 @@ export function QualityImpactsModal({
                     <td className="px-4 py-2.5 font-semibold text-slate-900">
                       {item.lotLabel}
                     </td>
-                    <td className="px-4 py-2.5 text-slate-700 font-medium whitespace-nowrap">
+                    <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap font-medium">
                       {item.tankCode || '—'}
                     </td>
                     <td className="px-4 py-2.5 text-slate-600 max-w-xs">

@@ -9,6 +9,7 @@ import {
   Download,
   FileSpreadsheet,
   FileUp,
+  FlaskConical,
   GitFork,
   LogIn,
   LogOut,
@@ -147,6 +148,7 @@ import {
 import { ImportPasteModal } from './components/ImportPasteModal';
 import { MixedOrderModal } from './components/MixedOrderModal';
 import { PeriodFilterBar } from './components/PeriodFilterBar';
+import { PiImpactsManager } from './components/PiImpactsManager';
 import { PlanSpreadsheet } from './components/PlanSpreadsheet';
 import { ProductCatalogModal } from './components/ProductCatalogModal';
 import { ProductionDashboard } from './components/ProductionDashboard';
@@ -155,6 +157,15 @@ import { SapPaImportModal } from './components/SapPaImportModal';
 import { SyncConflictModal } from './components/SyncConflictModal';
 import { ErrorAlertModal } from './components/ErrorAlertModal';
 import { ErrorHistoryModal } from './components/ErrorHistoryModal';
+import {
+  createWorkspacePiImpact,
+  deleteWorkspacePiImpact,
+  loadLocalPiImpacts,
+  saveLocalPiImpacts,
+  subscribeWorkspacePiImpacts,
+  updateWorkspacePiImpact,
+} from './services/piImpactRepository';
+import { hasPlanRowPiImpact, type PiImpactRecord } from './utils/piImpactLogic';
 import {
   installGlobalErrorListeners,
   openErrorHistoryModal,
@@ -292,6 +303,7 @@ export default function App() {
 
   const [rows, setRows] = useState<PlanRow[]>([]);
   const [products, setProducts] = useState<ProductCatalogEntry[]>([]);
+  const [piImpacts, setPiImpacts] = useState<PiImpactRecord[]>(() => loadLocalPiImpacts());
   const [loading, setLoading] = useState(true);
   const [errorBanner, setErrorBanner] = useState('');
   const [toastMsg, setToastMsg] = useState('');
@@ -316,6 +328,7 @@ export default function App() {
   const [resolvingConflict, setResolvingConflict] = useState(false);
 
   const [activeTab, setActiveTab] = useState<'plan' | 'dashboard'>('plan');
+  const [dataManagementView, setDataManagementView] = useState<'plan' | 'impacts_pi'>('plan');
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>(DEFAULT_PERIOD_FILTER);
   const [globalSearch, setGlobalSearch] = useState('');
   const [filters, setFilters] = useState<ColumnFilters>({});
@@ -450,6 +463,8 @@ export default function App() {
     rowsRef.current = [];
     setProducts([]);
     productsRef.current = [];
+    setPiImpacts([]);
+    setDataManagementView('plan');
     setSapImportHistory([]);
     setSapPaImportHistory([]);
     setSelectedRowIds(new Set());
@@ -845,12 +860,25 @@ export default function App() {
       if (!cancelled) setSapPaImportHistory(records);
     });
 
+    const unsubPiImpacts = subscribeWorkspacePiImpacts(
+      (records) => {
+        if (!cancelled) {
+          setPiImpacts(records);
+          saveLocalPiImpacts(records);
+        }
+      },
+      () => {
+        // Keep local mirror gracefully on transient Firestore error
+      },
+    );
+
     return () => {
       cancelled = true;
       unsubRows();
       unsubProducts();
       unsubSapPi();
       unsubSapPa();
+      unsubPiImpacts();
     };
   }, [accessStatus, user?.uid]);
 
@@ -927,6 +955,130 @@ export default function App() {
       return next;
     });
   }, []);
+
+  const piImpactsBadgeCount = useMemo(
+    () => piImpacts.length + rows.filter((r) => hasPlanRowPiImpact(r)).length,
+    [piImpacts, rows],
+  );
+
+  const handleCreatePiImpact = async (record: PiImpactRecord) => {
+    if (!requirePermission(permissionsRef.current.canCreateRows, 'Registrar Impacto PI') || !user) {
+      return;
+    }
+    const prevSnapshot = piImpacts;
+    setPiImpacts((prev) => {
+      const next = [record, ...prev.filter((item) => item.id !== record.id)];
+      saveLocalPiImpacts(next);
+      return next;
+    });
+    setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
+    try {
+      await createWorkspacePiImpact(user.uid, user.email ?? '', record);
+      setLastSyncedAtMs(Date.now());
+      notify(`Impacto PI registrado: ${record.biorreator} (${record.produto}).`);
+    } catch (err) {
+      setPiImpacts(prevSnapshot);
+      saveLocalPiImpacts(prevSnapshot);
+      const msg = formatFriendlyError(err, 'Erro ao salvar impacto PI na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Registrar impacto PI',
+        description: msg,
+        location: 'Gestão de Dados — Impactos PI',
+        componentOrFunction: 'handleCreatePiImpact',
+        affectedRecordIds: [record.id],
+        firestorePath: 'workspacePiImpacts',
+        unsavedChanges: true,
+      });
+      throw err;
+    } finally {
+      setSavingCount((c) => Math.max(0, c - 1));
+    }
+  };
+
+  const handleUpdatePiImpact = async (record: PiImpactRecord) => {
+    if (!requirePermission(permissionsRef.current.canEditCells, 'Atualizar Impacto PI') || !user) {
+      return;
+    }
+    const prevSnapshot = piImpacts;
+    const updatedRecord: PiImpactRecord = {
+      ...record,
+      updatedAtMs: Date.now(),
+      updatedByEmail: user.email ?? undefined,
+    };
+    setPiImpacts((prev) => {
+      const next = prev.map((item) => (item.id === record.id ? updatedRecord : item));
+      saveLocalPiImpacts(next);
+      return next;
+    });
+    setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
+    try {
+      await updateWorkspacePiImpact(user.email ?? '', updatedRecord);
+      setLastSyncedAtMs(Date.now());
+    } catch (err) {
+      setPiImpacts(prevSnapshot);
+      saveLocalPiImpacts(prevSnapshot);
+      const msg = formatFriendlyError(err, 'Erro ao atualizar impacto PI na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Atualizar impacto PI',
+        description: msg,
+        location: 'Gestão de Dados — Impactos PI',
+        componentOrFunction: 'handleUpdatePiImpact',
+        affectedRecordIds: [record.id],
+        firestorePath: 'workspacePiImpacts',
+        unsavedChanges: true,
+      });
+    } finally {
+      setSavingCount((c) => Math.max(0, c - 1));
+    }
+  };
+
+  const handleDeletePiImpact = async (impactId: string) => {
+    if (!requirePermission(permissionsRef.current.canDeleteRows, 'Excluir Impacto PI') || !user) {
+      return;
+    }
+    const prevSnapshot = piImpacts;
+    setPiImpacts((prev) => {
+      const next = prev.filter((item) => item.id !== impactId);
+      saveLocalPiImpacts(next);
+      return next;
+    });
+    setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
+    try {
+      await deleteWorkspacePiImpact(impactId);
+      setLastSyncedAtMs(Date.now());
+      notify('Registro de Impacto PI excluído.');
+    } catch (err) {
+      setPiImpacts(prevSnapshot);
+      saveLocalPiImpacts(prevSnapshot);
+      const msg = formatFriendlyError(err, 'Erro ao excluir impacto PI na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Excluir impacto PI',
+        description: msg,
+        location: 'Gestão de Dados — Impactos PI',
+        componentOrFunction: 'handleDeletePiImpact',
+        affectedRecordIds: [impactId],
+        firestorePath: 'workspacePiImpacts',
+        unsavedChanges: true,
+      });
+    } finally {
+      setSavingCount((c) => Math.max(0, c - 1));
+    }
+  };
 
   const handleClearAllFilters = () => {
     setPeriodFilter((prev) => ({
@@ -2713,10 +2865,10 @@ export default function App() {
         targetType: 'workspace',
         targetId: 'main',
         targetLabel: `${confirmedCount} linha(s)`,
-        summary: `Migração validada para a base compartilhada (${confirmedCount} linha(s), 36 colunas preservadas).`,
+        summary: `Migração validada para a base compartilhada (${confirmedCount} linha(s), 37 colunas preservadas).`,
       });
       notify(
-        `Migração concluída e validada: ${confirmedCount} linha(s) e 36 colunas gravadas na base compartilhada.`,
+        `Migração concluída e validada: ${confirmedCount} linha(s) e 37 colunas gravadas na base compartilhada.`,
       );
     } catch (err) {
       const msg = formatFriendlyError(err, 'Falha ao migrar linhas para a base compartilhada.');
@@ -2931,7 +3083,7 @@ export default function App() {
   const handleExportExcel = () => {
     try {
       exportPlanToExcel(rows);
-      notify(`Exportado Excel com ${rows.length} linha(s) e 36 colunas.`);
+      notify(`Exportado Excel com ${rows.length} linha(s) e 37 colunas.`);
     } catch (err) {
       const msg = formatFriendlyError(err, 'Não foi possível gerar o arquivo Excel para exportação.');
       setErrorBanner(msg);
@@ -3263,6 +3415,7 @@ export default function App() {
             <ProductionDashboard
               rows={rows}
               products={products}
+              piImpacts={piImpacts}
               lastSyncedAtMs={lastSyncedAtMs}
               loading={loading}
               userUid={user?.uid ?? null}
@@ -3271,6 +3424,72 @@ export default function App() {
             />
           ) : (
             <main className="flex-1 flex flex-col min-h-0">
+            {/* Sub-navegação de Gestão de Dados: Plano de Produção (36 col.) | Impactos PI */}
+            <div className="px-3 sm:px-4 py-1.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-3 shrink-0">
+              <div
+                className="inline-flex bg-slate-200/80 p-0.5 rounded-lg gap-0.5"
+                role="tablist"
+                aria-label="Bases de Gestão de Dados"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dataManagementView === 'plan'}
+                  data-testid="data-subtab-plan"
+                  onClick={() => setDataManagementView('plan')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    dataManagementView === 'plan'
+                      ? 'bg-white text-slate-900 shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Table2 className="w-3.5 h-3.5 text-slate-500" />
+                  Plano de Produção
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={dataManagementView === 'impacts_pi'}
+                  data-testid="data-subtab-impacts-pi"
+                  onClick={() => setDataManagementView('impacts_pi')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md transition-colors cursor-pointer ${
+                    dataManagementView === 'impacts_pi'
+                      ? 'bg-white text-[#6D28D9] shadow-2xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FlaskConical className="w-3.5 h-3.5 text-[#7C3AED]" />
+                  Impactos PI
+                  {piImpactsBadgeCount > 0 && (
+                    <span className="ml-0.5 px-1.5 py-0.2 rounded-full text-[10.5px] font-bold bg-violet-100 text-violet-800 tabular-nums">
+                      {piImpactsBadgeCount}
+                    </span>
+                  )}
+                </button>
+              </div>
+              {dataManagementView === 'impacts_pi' && !permissions.canEditCells && (
+                <span className="text-[11px] text-slate-500">
+                  Modo consulta · somente leitura
+                </span>
+              )}
+            </div>
+
+            {dataManagementView === 'impacts_pi' ? (
+              <PiImpactsManager
+                piImpacts={piImpacts}
+                planRows={rows}
+                products={products}
+                readOnly={!permissions.canEditCells}
+                canCreate={permissions.canCreateRows}
+                canDelete={permissions.canDeleteRows}
+                saving={savingCount > 0}
+                onCreateImpact={handleCreatePiImpact}
+                onUpdateImpact={handleUpdatePiImpact}
+                onDeleteImpact={handleDeletePiImpact}
+                onUpdatePlanCell={(rowId, key, val) => void handleUpdateCell(rowId, key, val)}
+              />
+            ) : (
+            <>
             {/* Barra de ferramentas horizontal organizada em dois grupos visuais */}
             <div className={`px-3 sm:px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 ${selectedRowIds.size > 0 ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'}`}>
               <div className={`flex items-center gap-2 min-w-0 ${selectedRowIds.size > 0 ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'}`}>
@@ -3584,6 +3803,8 @@ export default function App() {
               }}
               onLoadDemoRows={() => void handleLoadDemoRows()}
             />
+            </>
+            )}
             </main>
           )}
         </>

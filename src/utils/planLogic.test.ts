@@ -70,6 +70,7 @@ const EXPECTED_HEADERS = [
   'Detalhes de plano',
   'Volumes (Litros) (PI)',
   'Volume (Doses) (PI)',
+  'Biorreator / Escala impactada',
   'Tipo de perda (PI)',
   'Comentários (PI)',
   'Volumes (Litros) (PA)',
@@ -78,16 +79,26 @@ const EXPECTED_HEADERS = [
   'Comentários (PA)',
 ];
 
-test('contains all 36 mandatory columns in the exact original sequence', () => {
-  assert.equal(PLAN_COLUMNS.length, 36);
+test('contains all 37 mandatory columns in the exact official sequence', () => {
+  assert.equal(PLAN_COLUMNS.length, 37);
   assert.deepEqual(
     PLAN_COLUMNS.map((c) => c.label),
     EXPECTED_HEADERS,
   );
   assert.deepEqual(
     PLAN_COLUMNS.map((c) => c.index),
-    Array.from({ length: 36 }, (_, i) => i + 1),
+    Array.from({ length: 37 }, (_, i) => i + 1),
   );
+  assert.equal(PLAN_COLUMNS[29].key, 'perdaPiDoses');
+  assert.equal(PLAN_COLUMNS[30].key, 'biorreatorImpactadoPi');
+  assert.equal(PLAN_COLUMNS[30].index, 31);
+  assert.equal(PLAN_COLUMNS[30].tone, 'loss_pi');
+  assert.equal(PLAN_COLUMNS[31].key, 'tipoPerdaPi');
+  assert.equal(PLAN_COLUMNS[31].index, 32);
+  assert.equal(PLAN_COLUMNS[33].key, 'perdaPaLitros');
+  assert.equal(PLAN_COLUMNS[33].index, 34);
+  assert.equal(PLAN_COLUMNS[36].key, 'comentariosPa');
+  assert.equal(PLAN_COLUMNS[36].index, 37);
 });
 
 test('preserves leading zeros in orders, batches, and SKUs', () => {
@@ -259,12 +270,13 @@ test('formatRowsToTsv round-trips column headers and leading zeros', () => {
   const demo = buildDemoRows().slice(0, 2);
   const tsv = formatRowsToTsv(demo, true);
   const matrix = parseDelimitedMatrix(tsv, '\t');
-  assert.equal(matrix[0].length, 36);
+  assert.equal(matrix[0].length, 37);
   const mapped = mapMatrixToIncomingRows(matrix, 0);
   assert.equal(mapped.detectedHeader, true);
   assert.equal(mapped.rows[0].ordemPi, '00048102');
   assert.equal(mapped.rows[1].ordemPi, '00048102');
   assert.equal(resolveColumnKeyFromHeader("SH's Realizados (PI)"), 'shsRealizadosPi');
+  assert.equal(resolveColumnKeyFromHeader('Biorreator / Escala impactada'), 'biorreatorImpactadoPi');
   assert.equal(formatDateForDisplay('2026-12-23'), '23/12/2026');
 });
 
@@ -500,7 +512,7 @@ test('supports custom product added dynamically to catalog', () => {
   });
 });
 
-test('defines exact exclusive lists for Status PI, Status PA, and the 6 bioreactors', () => {
+test('defines exact exclusive lists for Status PI, Status PA, and the 16 bioreactors', () => {
   assert.deepEqual(STATUS_PI_OPTIONS, [
     'Envase programado',
     'Análise CQ',
@@ -517,6 +529,16 @@ test('defines exact exclusive lists for Status PI, Status PA, and the 6 bioreact
     'Envase Cancelado',
   ]);
   assert.deepEqual(BIORREATOR_OPTIONS, [
+    'BIO-01 (100L)',
+    'BIO-02 (100L)',
+    'BIO-03 (100L)',
+    'BIO-04 (100L)',
+    'BIO-05 (100L)',
+    'BIO-06 (500L)',
+    'BIO-07 (500L)',
+    'BIO-08 (500L)',
+    'BIO-09 (500L)',
+    'BIO-10 (500L)',
     'BIO-11 (5000L)',
     'BIO-12 (5000L)',
     'BIO-13 (5000L)',
@@ -1113,7 +1135,7 @@ test('formats numeric columns as rounded integers with thousand dots while stori
       importSummary.items[0].merged.perdaPiLitros,
       PLAN_COLUMNS.find((c) => c.key === 'perdaPiLitros')!,
     ),
-    '1.251',
+    '1.250,6',
   );
 
   // Filter options display formatted labels while matching searches on formatted AND raw strings
@@ -1132,6 +1154,96 @@ test('formats numeric columns as rounded integers with thousand dots while stori
   assert.equal(filterAndSortRows([rowA, rowB], {}, null, '2.498').length, 1);
 });
 
+test('biorreatorImpactadoPi auto-suggests Volumes (Litros) (PI) from Product x Scale matrix and preserves manual overrides', () => {
+  const perdaPiLitrosCol = PLAN_COLUMNS.find((c) => c.key === 'perdaPiLitros')!;
 
+  // 1. Premier: 100L -> 97,7 | 5000L -> 3847,7 | 3000L (Sacarose) -> 1155 | 500L fallback -> 500
+  const premierRow = createNewPlanRow(0, { produto: 'MASTERFIX L PREMIER (2000 ML)' });
+  const p100 = computeCellUpdatePatch(premierRow, 'biorreatorImpactadoPi', 'BIO-01 (100L)');
+  assert.equal(p100.biorreatorImpactadoPi, 'BIO-01 (100L)');
+  assert.equal(p100.perdaPiLitros, '97,7');
+  assert.equal(formatCellValueForDisplay(p100.perdaPiLitros!, perdaPiLitrosCol), '97,7');
 
+  const premierAfter100 = { ...premierRow, ...p100 };
+  const p5000 = computeCellUpdatePatch(premierAfter100, 'biorreatorImpactadoPi', 'BIO-11 (5000L)');
+  assert.equal(p5000.perdaPiLitros, '3847,7');
+  assert.equal(formatCellValueForDisplay(p5000.perdaPiLitros!, perdaPiLitrosCol), '3.847,7');
 
+  const premierAfter5000 = { ...premierAfter100, ...p5000 };
+  const p3000 = computeCellUpdatePatch(premierAfter5000, 'biorreatorImpactadoPi', 'BIO-15 (3000L)');
+  assert.equal(p3000.perdaPiLitros, '1155');
+  assert.equal(formatCellValueForDisplay(p3000.perdaPiLitros!, perdaPiLitrosCol), '1.155');
+
+  const premierAfter3000 = { ...premierAfter5000, ...p3000 };
+  const p500 = computeCellUpdatePatch(premierAfter3000, 'biorreatorImpactadoPi', 'BIO-06 (500L)');
+  assert.equal(p500.perdaPiLitros, '500');
+
+  // Clearing bioreactor clears auto-suggested volume
+  const premierAfter500 = { ...premierAfter3000, ...p500 };
+  const cleared = computeCellUpdatePatch(premierAfter500, 'biorreatorImpactadoPi', '');
+  assert.equal(cleared.biorreatorImpactadoPi, '');
+  assert.equal(cleared.perdaPiLitros, '');
+
+  // 2. Dual Force: 100L -> 97,7 | 500L -> 497,7 | 5000L -> 4497,7 | 3000L -> 1155
+  const dualRow = createNewPlanRow(1, { produto: 'MASTERFIX L DUAL FORCE (2000ML)' });
+  assert.equal(
+    computeCellUpdatePatch(dualRow, 'biorreatorImpactadoPi', 'BIO-02 (100L)').perdaPiLitros,
+    '97,7',
+  );
+  assert.equal(
+    computeCellUpdatePatch(dualRow, 'biorreatorImpactadoPi', 'BIO-07 (500L)').perdaPiLitros,
+    '497,7',
+  );
+  const d5000 = computeCellUpdatePatch(dualRow, 'biorreatorImpactadoPi', 'BIO-12 (5000L)');
+  assert.equal(d5000.perdaPiLitros, '4497,7');
+  assert.equal(formatCellValueForDisplay(d5000.perdaPiLitros!, perdaPiLitrosCol), '4.497,7');
+  assert.equal(
+    computeCellUpdatePatch(dualRow, 'biorreatorImpactadoPi', 'BIO-16 (3000L)').perdaPiLitros,
+    '1155',
+  );
+
+  // 3. Manual edit to perdaPiLitros is preserved when changing or clearing biorreatorImpactadoPi
+  const manualRow = createNewPlanRow(2, {
+    produto: 'MASTERFIX L PREMIER (2000 ML)',
+    biorreatorImpactadoPi: 'BIO-01 (100L)',
+    perdaPiLitros: '250,5',
+  });
+  const afterChange = computeCellUpdatePatch(manualRow, 'biorreatorImpactadoPi', 'BIO-11 (5000L)');
+  assert.equal(afterChange.biorreatorImpactadoPi, 'BIO-11 (5000L)');
+  assert.equal(afterChange.perdaPiLitros, undefined);
+
+  const afterClear = computeCellUpdatePatch(manualRow, 'biorreatorImpactadoPi', '');
+  assert.equal(afterClear.biorreatorImpactadoPi, '');
+  assert.equal(afterClear.perdaPiLitros, undefined);
+});
+
+test('legacy 36-column header and headerless matrices import cleanly leaving biorreatorImpactadoPi blank', () => {
+  // Header-based 36-column matrix (without Biorreator / Escala impactada)
+  const legacy36Cols = PLAN_COLUMNS.filter((c) => c.key !== 'biorreatorImpactadoPi');
+  assert.equal(legacy36Cols.length, 36);
+  const headerRow = legacy36Cols.map((c) => c.label);
+  const dataRow = legacy36Cols.map((c) => {
+    if (c.key === 'ordemPi') return '00099111';
+    if (c.key === 'perdaPiLitros') return '97,7';
+    if (c.key === 'tipoPerdaPi') return 'Contaminação / Desvio CQ';
+    if (c.key === 'comentariosPa') return 'Sem desvio PA';
+    return '';
+  });
+
+  const mappedWithHeader = mapMatrixToIncomingRows([headerRow, dataRow], 0);
+  assert.equal(mappedWithHeader.detectedHeader, true);
+  assert.equal(mappedWithHeader.rows[0].ordemPi, '00099111');
+  assert.equal(mappedWithHeader.rows[0].perdaPiLitros, '97,7');
+  assert.equal(mappedWithHeader.rows[0].biorreatorImpactadoPi, undefined);
+  assert.equal(mappedWithHeader.rows[0].tipoPerdaPi, 'Contaminação / Desvio CQ');
+  assert.equal(mappedWithHeader.rows[0].comentariosPa, 'Sem desvio PA');
+
+  // Headerless 36-column positional matrix (must NOT shift tipoPerdaPi..comentariosPa)
+  const mappedPositional = mapMatrixToIncomingRows([dataRow], 0);
+  assert.equal(mappedPositional.detectedHeader, false);
+  assert.equal(mappedPositional.rows[0].ordemPi, '00099111');
+  assert.equal(mappedPositional.rows[0].perdaPiLitros, '97,7');
+  assert.equal(mappedPositional.rows[0].biorreatorImpactadoPi, undefined);
+  assert.equal(mappedPositional.rows[0].tipoPerdaPi, 'Contaminação / Desvio CQ');
+  assert.equal(mappedPositional.rows[0].comentariosPa, 'Sem desvio PA');
+});

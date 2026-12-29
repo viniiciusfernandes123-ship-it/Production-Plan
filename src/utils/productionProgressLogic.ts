@@ -10,6 +10,50 @@ import {
 } from './productionDashboardLogic';
 
 export type ProgressStage = 'PI' | 'PA';
+export type ExportMarketCode = 'PY' | 'EU';
+export type ProductFamilyCode = 'PREMIER' | 'DUAL_FORCE';
+
+export const PREMIER_PY_KEY = 'MASTERFIX L PREMIER (2000 ML) PY';
+export const PREMIER_EU_KEY = 'MASTERFIX L PREMIER (2.000 ML) EU';
+export const DUAL_FORCE_PY_KEY = 'MASTERFIX L DUAL FORCE (2000ML) PY';
+
+export interface ProductExportPaSpec {
+  key: string;
+  shortName: string;
+  parentFamily: ProductFamilyCode;
+  exportCode: ExportMarketCode;
+  subLabel: 'PY' | 'EU';
+}
+
+export const PRODUCT_EXPORT_PA_SPECS: ReadonlyArray<ProductExportPaSpec> = [
+  {
+    key: DUAL_FORCE_PY_KEY,
+    shortName: 'Dual Force PY',
+    parentFamily: 'DUAL_FORCE',
+    exportCode: 'PY',
+    subLabel: 'PY',
+  },
+  {
+    key: PREMIER_PY_KEY,
+    shortName: 'Premier PY',
+    parentFamily: 'PREMIER',
+    exportCode: 'PY',
+    subLabel: 'PY',
+  },
+  {
+    key: PREMIER_EU_KEY,
+    shortName: 'Premier EU',
+    parentFamily: 'PREMIER',
+    exportCode: 'EU',
+    subLabel: 'EU',
+  },
+];
+
+const PRODUCT_EXPORT_PA_KEY_SET = new Set<string>(PRODUCT_EXPORT_PA_SPECS.map((s) => s.key));
+const LEGACY_GENERIC_EXPORT_KEYS = new Set<string>([
+  'Exportação — PY (Paraguai)',
+  'Exportação — EU (Europa)',
+]);
 
 export interface AnnualProjectionStageMap {
   /** productName -> array of 12 nullable manual dose values (null = auto from base / 0) */
@@ -81,6 +125,9 @@ export interface TrajectoryMonthPoint {
 
 export interface ProductProgressStageRow {
   stage: ProgressStage;
+  subLabel: string; // 'HALB' | 'FERT' | 'PY' | 'EU'
+  exportKey?: string | null;
+  exportMarket?: ExportMarketCode | null;
   alreadyRealized: number;
   projectedIncrement: number;
   projectedTotal: number;
@@ -95,7 +142,8 @@ export interface ProductProgressCardItem {
   shortName: string;
   pi: ProductProgressStageRow;
   pa: ProductProgressStageRow;
-  isInactive: boolean; // both PI and PA are 0% -> 0%
+  exportPaRows: ProductProgressStageRow[];
+  isInactive: boolean; // true when PI, regular PA, and all export PA rows are 0% -> 0%
 }
 
 export interface StageModalMatrix {
@@ -103,6 +151,8 @@ export interface StageModalMatrix {
   products: Array<{
     produto: string;
     shortName: string;
+    subtitle?: string;
+    exportMarket?: ExportMarketCode | null;
     months: ProductMonthBreakdown[];
     metaAnual: number;
   }>;
@@ -217,9 +267,11 @@ function isReprovadoStatus(statusRaw: string | undefined): boolean {
 function shortenProductDisplay(produto: string): string {
   const trimmed = produto.trim();
   if (!trimmed) return 'Sem produto';
+  const exportSpec = PRODUCT_EXPORT_PA_SPECS.find((s) => s.key === trimmed);
+  if (exportSpec) return exportSpec.shortName;
   const cleaned = trimmed
     .replace(/^MASTERFIX\s+L\s+/i, '')
-    .replace(/\(\s*2000\s*ML\s*\)/i, '')
+    .replace(/\(\s*2\.?000\s*ML\s*\)/i, '')
     .replace(/\s+/g, ' ')
     .trim();
   if (!cleaned) return trimmed;
@@ -227,6 +279,90 @@ function shortenProductDisplay(produto: string): string {
     .split(' ')
     .map((w) => (w.length <= 2 ? w.toUpperCase() : w[0].toUpperCase() + w.slice(1).toLowerCase()))
     .join(' ');
+}
+
+export function isProductExportPaKey(name: string): boolean {
+  return PRODUCT_EXPORT_PA_KEY_SET.has(name);
+}
+
+export function detectProductFamilyFromText(
+  text: string | undefined | null,
+): ProductFamilyCode | null {
+  const norm = normalizeTextNoAccents(text);
+  if (!norm) return null;
+  if (norm.includes('premier')) return 'PREMIER';
+  if (norm.includes('dual force') || norm.includes('dualforce')) return 'DUAL_FORCE';
+  return null;
+}
+
+export function detectExportMarketFromText(
+  text: string | undefined | null,
+): ExportMarketCode | null {
+  const norm = normalizeTextNoAccents(text);
+  if (!norm) return null;
+  if (
+    /(?:^|[^a-z0-9])py(?:$|[^a-z0-9])/.test(norm) ||
+    norm.includes('paraguai') ||
+    norm.includes('paraguay')
+  ) {
+    return 'PY';
+  }
+  if (
+    /(?:^|[^a-z0-9])eu(?:$|[^a-z0-9])/.test(norm) ||
+    norm.includes('europa') ||
+    norm.includes('europe')
+  ) {
+    return 'EU';
+  }
+  return null;
+}
+
+export function detectRowProductFamily(row: PlanRow): ProductFamilyCode | null {
+  const byName = detectProductFamilyFromText(row.produto);
+  if (byName) return byName;
+  const skuPi = (row.skuPi ?? '').trim();
+  const skuPa = (row.skuPa ?? '').trim();
+  if (skuPi === '2000269' || skuPa === '1000613' || skuPa === '1000636' || skuPa === '1000660') {
+    return 'PREMIER';
+  }
+  if (skuPi === '2000268' || skuPa === '1000617' || skuPa === '1000622') {
+    return 'DUAL_FORCE';
+  }
+  return null;
+}
+
+export function detectRowExportMarket(
+  row: PlanRow,
+  products: ProductCatalogEntry[],
+): ExportMarketCode | null {
+  const resolved = resolveRowMarket(row, products);
+  if (resolved === 'Paraguai (PY)') return 'PY';
+  if (resolved === 'Europa (EU)') return 'EU';
+  return detectExportMarketFromText(row.produto);
+}
+
+export function resolveExportPaKeyFromText(text: string | undefined | null): string | null {
+  const family = detectProductFamilyFromText(text);
+  const market = detectExportMarketFromText(text);
+  if (!family || !market) return null;
+  const match = PRODUCT_EXPORT_PA_SPECS.find(
+    (s) => s.parentFamily === family && s.exportCode === market,
+  );
+  return match?.key ?? null;
+}
+
+export function resolveRowExportPaKey(
+  row: PlanRow,
+  products: ProductCatalogEntry[],
+): string | null {
+  const market = detectRowExportMarket(row, products);
+  if (!market) return null;
+  const family = detectRowProductFamily(row);
+  if (!family) return null;
+  const match = PRODUCT_EXPORT_PA_SPECS.find(
+    (s) => s.parentFamily === family && s.exportCode === market,
+  );
+  return match?.key ?? null;
 }
 
 interface StageExtractedRow {
@@ -240,51 +376,121 @@ interface StageExtractedRow {
   isReplacement: boolean;
 }
 
+function resolveCanonicalFamilyParents(
+  rows: PlanRow[],
+  products: ProductCatalogEntry[],
+): Record<ProductFamilyCode, string> {
+  const parents: Record<ProductFamilyCode, string> = {
+    PREMIER: 'MASTERFIX L PREMIER (2000 ML)',
+    DUAL_FORCE: 'MASTERFIX L DUAL FORCE (2000ML)',
+  };
+
+  const candidates: string[] = [];
+  for (const entry of products) {
+    if (entry.name?.trim()) candidates.push(entry.name.trim());
+  }
+  for (const row of rows) {
+    if (row.produto?.trim()) candidates.push(row.produto.trim());
+  }
+
+  for (const fam of ['PREMIER', 'DUAL_FORCE'] as ProductFamilyCode[]) {
+    const match = candidates.find(
+      (name) =>
+        detectProductFamilyFromText(name) === fam &&
+        detectExportMarketFromText(name) === null &&
+        !LEGACY_GENERIC_EXPORT_KEYS.has(name),
+    );
+    if (match) parents[fam] = match;
+  }
+
+  return parents;
+}
+
 function extractStageRows(
   rows: PlanRow[],
   products: ProductCatalogEntry[],
   stage: ProgressStage,
   filters: Pick<DashboardFilters, 'product' | 'market'>,
+  canonicalParents: Record<ProductFamilyCode, string>,
 ): StageExtractedRow[] {
+  const filterProd = (filters.product ?? '').trim();
+  const filterExportKey = filterProd ? resolveExportPaKeyFromText(filterProd) : null;
+  const filterFamily = filterProd && !filterExportKey ? detectProductFamilyFromText(filterProd) : null;
+
   const filtered = rows.filter((row) => {
     const statusRaw = stage === 'PI' ? row.statusPi : row.statusPa;
     if (isCanceledStatus(statusRaw)) return false;
-    if (filters.product && (row.produto ?? '').trim() !== filters.product) return false;
+    if (filterProd) {
+      const rowProd = (row.produto ?? '').trim();
+      if (filterExportKey) {
+        const rowExpKey = resolveRowExportPaKey(row, products);
+        if (rowProd !== filterProd && rowExpKey !== filterExportKey) return false;
+      } else {
+        const matchesExact = rowProd === filterProd;
+        const matchesFamilyExport =
+          filterFamily !== null &&
+          detectRowProductFamily(row) === filterFamily &&
+          detectRowExportMarket(row, products) !== null;
+        if (!matchesExact && !matchesFamilyExport) return false;
+      }
+    }
     if (filters.market && resolveRowMarket(row, products) !== filters.market) return false;
     return true;
   });
 
-  const extracted: StageExtractedRow[] = filtered.map((row) => {
-    const produto = (row.produto ?? '').trim() || 'Sem produto';
+  const extracted: StageExtractedRow[] = [];
+
+  for (const row of filtered) {
+    const rawProduto = (row.produto ?? '').trim() || 'Sem produto';
     const statusRaw = stage === 'PI' ? row.statusPi : row.statusPa;
     const isReprovado = isReprovadoStatus(statusRaw);
     const isReplacement = containsReposicaoText(row.detalhesPlano);
 
     if (stage === 'PI') {
       const envaseIso = toIsoDateStrict(row.dataEnvasePi);
-      return {
+      const rowFam = detectRowProductFamily(row);
+      const piBucketProduto =
+        rowFam && detectExportMarketFromText(rawProduto) !== null
+          ? canonicalParents[rowFam]
+          : rawProduto;
+
+      extracted.push({
         row,
-        produto,
+        produto: piBucketProduto,
         planned: parsePositiveDoses(row.planoVolumePiDoses),
         realized: parsePositiveDoses(row.volumeRealizadoPiDoses),
         plannedDateIso: envaseIso,
         realizedDateIso: envaseIso,
         isReprovado,
         isReplacement,
-      };
+      });
+      continue;
     }
 
-    return {
+    // Stage PA: route Premier PY, Premier EU, and Dual Force PY strictly to their export keys;
+    // exclude any PY or EU record from regular PA | FERT to prevent double counting.
+    const exportMarket = detectRowExportMarket(row, products);
+    let paBucketProduto = rawProduto;
+    if (exportMarket !== null) {
+      const exportKey = resolveRowExportPaKey(row, products);
+      if (!exportKey) {
+        // Non-mapped PY/EU row: do not pollute regular PA
+        continue;
+      }
+      paBucketProduto = exportKey;
+    }
+
+    extracted.push({
       row,
-      produto,
+      produto: paBucketProduto,
       planned: parsePositiveDoses(row.planoVolumePaDoses),
       realized: parsePositiveDoses(row.volumePaDoses),
       plannedDateIso: toIsoDateStrict(row.previsaoLiberacaoPa),
       realizedDateIso: toIsoDateStrict(row.dataRealizadoPa),
       isReprovado,
       isReplacement,
-    };
-  });
+    });
+  }
 
   if (stage !== 'PI') return extracted;
 
@@ -610,61 +816,117 @@ export function computeProductionProgressReport(params: {
   const projectedMonthShort = PROGRESS_SHORT_MONTHS[projectedMonthIndex];
   const projectedMonthFull = PROGRESS_FULL_MONTHS[projectedMonthIndex] ?? projectedMonthShort;
 
+  const canonicalParents = resolveCanonicalFamilyParents(rows, products);
+
   // Extract filtered rows per stage (PI & PA)
-  const piExtracted = extractStageRows(rows, products, 'PI', filters);
-  const paExtracted = extractStageRows(rows, products, 'PA', filters);
+  const piExtracted = extractStageRows(rows, products, 'PI', filters, canonicalParents);
+  const paExtracted = extractStageRows(rows, products, 'PA', filters, canonicalParents);
 
   const piByProduct = aggregateByProductAndMonth(piExtracted, year);
   const paByProduct = aggregateByProductAndMonth(paExtracted, year);
 
-  // Build canonical product universe respecting active Product & Market filters
-  const productSet = new Set<string>();
+  // Unfiltered base aggregates for the Annual Plan / Projection modal
+  const unfilteredPiByProd = aggregateByProductAndMonth(
+    extractStageRows(rows, products, 'PI', { product: '', market: '' }, canonicalParents),
+    year,
+  );
+  const unfilteredPaByProd = aggregateByProductAndMonth(
+    extractStageRows(rows, products, 'PA', { product: '', market: '' }, canonicalParents),
+    year,
+  );
+
+  // Helper: ignore legacy generic export keys and export-variant product names when listing domestic parent cards
+  const isExcludedFromDomesticList = (name: string): boolean => {
+    const trimmed = name.trim();
+    if (!trimmed) return true;
+    if (LEGACY_GENERIC_EXPORT_KEYS.has(trimmed)) return true;
+    if (isProductExportPaKey(trimmed)) return true;
+    if (detectExportMarketFromText(trimmed) !== null) return true;
+    return false;
+  };
+
+  // Build canonical domestic product universe respecting active Product filter
+  const domesticProductSet = new Set<string>();
   const hasMarketFilter = Boolean(filters.market);
+  const filterProd = (filters.product ?? '').trim();
+  const filterExportKey = filterProd ? resolveExportPaKeyFromText(filterProd) : null;
+  const filterExportSpec = filterExportKey
+    ? PRODUCT_EXPORT_PA_SPECS.find((s) => s.key === filterExportKey) ?? null
+    : null;
 
   if (!hasMarketFilter) {
     for (const entry of products) {
       const name = entry.name.trim();
-      if (!name) continue;
-      if (filters.product && name !== filters.product) continue;
-      productSet.add(name);
+      if (isExcludedFromDomesticList(name)) continue;
+      if (filterProd && !filterExportSpec && name !== filterProd) continue;
+      if (filterExportSpec && name !== canonicalParents[filterExportSpec.parentFamily]) continue;
+      domesticProductSet.add(name);
     }
     if (projectionStore) {
       for (const name of [...Object.keys(projectionStore.PI), ...Object.keys(projectionStore.PA)]) {
-        if (filters.product && name !== filters.product) continue;
-        productSet.add(name);
+        if (isExcludedFromDomesticList(name)) continue;
+        if (filterProd && !filterExportSpec && name !== filterProd) continue;
+        if (filterExportSpec && name !== canonicalParents[filterExportSpec.parentFamily]) continue;
+        domesticProductSet.add(name);
       }
     }
   }
-  for (const name of piByProduct.keys()) productSet.add(name);
-  for (const name of paByProduct.keys()) productSet.add(name);
-
-  if (filters.product && !productSet.has(filters.product)) {
-    productSet.add(filters.product);
+  for (const name of piByProduct.keys()) {
+    if (!isExcludedFromDomesticList(name)) domesticProductSet.add(name);
+  }
+  for (const name of paByProduct.keys()) {
+    if (!isExcludedFromDomesticList(name)) domesticProductSet.add(name);
   }
 
-  // Full unfiltered product list for the modal (always lets user plan all catalog/base products)
-  const allProductSet = new Set<string>();
+  // Ensure parent card exists if its export PA key has data or manual projection
+  for (const spec of PRODUCT_EXPORT_PA_SPECS) {
+    const parentName = canonicalParents[spec.parentFamily];
+    if (filterExportSpec && filterExportSpec.key !== spec.key) continue;
+    if (filterProd && !filterExportSpec && parentName !== filterProd) continue;
+    if (paByProduct.has(spec.key) || projectionStore?.PA?.[spec.key]) {
+      domesticProductSet.add(parentName);
+    }
+  }
+
+  if (filterProd && !filterExportSpec && !isExcludedFromDomesticList(filterProd)) {
+    domesticProductSet.add(filterProd);
+  }
+  if (filterExportSpec) {
+    domesticProductSet.add(canonicalParents[filterExportSpec.parentFamily]);
+  }
+
+  // Domestic product list for modal (PI shows ONLY regular products; PA adds Dual Force PY, Premier PY, Premier EU)
+  const domesticModalSet = new Set<string>();
   for (const entry of products) {
-    if (entry.name.trim()) allProductSet.add(entry.name.trim());
+    const name = entry.name.trim();
+    if (!isExcludedFromDomesticList(name)) domesticModalSet.add(name);
   }
   for (const row of rows) {
-    if (row.produto?.trim()) allProductSet.add(row.produto.trim());
+    const name = row.produto?.trim() ?? '';
+    if (!isExcludedFromDomesticList(name)) domesticModalSet.add(name);
   }
   if (projectionStore) {
     for (const name of [...Object.keys(projectionStore.PI), ...Object.keys(projectionStore.PA)]) {
-      if (name.trim()) allProductSet.add(name.trim());
+      if (!isExcludedFromDomesticList(name)) domesticModalSet.add(name.trim());
     }
   }
-  const allProductNames = Array.from(allProductSet).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+  const domesticModalProductNames = Array.from(domesticModalSet).sort((a, b) =>
+    a.localeCompare(b, 'pt-BR'),
+  );
+  const allProductNames = [
+    ...domesticModalProductNames,
+    ...PRODUCT_EXPORT_PA_SPECS.map((s) => s.key),
+  ];
 
   // Build stage breakdowns for each active product
   const buildProductStageMetrics = (
     produto: string,
     stage: ProgressStage,
     byProd: Map<string, RawMonthlyAccumulator>,
+    allowManual: boolean = !hasMarketFilter,
   ) => {
     const raw = byProd.get(produto) ?? createRawMonthlyAccumulator();
-    const manualArr = !hasMarketFilter ? projectionStore?.[stage]?.[produto] : undefined;
+    const manualArr = allowManual ? projectionStore?.[stage]?.[produto] : undefined;
     const months = buildProductMonthBreakdowns(
       raw,
       manualArr,
@@ -740,7 +1002,7 @@ export function computeProductionProgressReport(params: {
     };
   };
 
-  // Aggregate totals across filtered products
+  // Aggregate totals across domestic products + product-specific PA export lines (Premier PY, Premier EU, Dual Force PY)
   const totalPiMetaByMonth = new Array<number>(12).fill(0);
   const totalPaMetaByMonth = new Array<number>(12).fill(0);
   const totalPiRealByMonth = new Array<number>(12).fill(0);
@@ -759,10 +1021,12 @@ export function computeProductionProgressReport(params: {
   let paMetaAnual = 0;
 
   const productCards: ProductProgressCardItem[] = [];
+  const attachedExportKeys = new Set<string>();
 
-  for (const produto of Array.from(productSet)) {
-    const pi = buildProductStageMetrics(produto, 'PI', piByProduct);
-    const pa = buildProductStageMetrics(produto, 'PA', paByProduct);
+  for (const produto of Array.from(domesticProductSet)) {
+    const allowDomesticManual = !hasMarketFilter && !filterExportSpec;
+    const pi = buildProductStageMetrics(produto, 'PI', piByProduct, allowDomesticManual);
+    const pa = buildProductStageMetrics(produto, 'PA', paByProduct, allowDomesticManual);
 
     for (let m = 0; m < 12; m += 1) {
       totalPiMetaByMonth[m] += pi.months[m].effectiveMeta;
@@ -783,17 +1047,69 @@ export function computeProductionProgressReport(params: {
     paNextMonthProj += pa.nextMonthProjected;
     paMetaAnual += pa.metaAnual;
 
+    // Attach product-specific PA export rows inside the parent card (Premier -> PY, EU; Dual Force -> PY; Soja -> none)
+    const family = detectProductFamilyFromText(produto);
+    const exportPaRows: ProductProgressStageRow[] = [];
+
+    if (family && produto === canonicalParents[family]) {
+      const specsForFamily = PRODUCT_EXPORT_PA_SPECS.filter((s) => s.parentFamily === family);
+      for (const spec of specsForFamily) {
+        if (attachedExportKeys.has(spec.key)) continue;
+        if (filterExportSpec && filterExportSpec.key !== spec.key) continue;
+        const marketMatchesFilter =
+          !hasMarketFilter ||
+          (spec.exportCode === 'PY' && filters.market === 'Paraguai (PY)') ||
+          (spec.exportCode === 'EU' && filters.market === 'Europa (EU)');
+        if (!marketMatchesFilter) continue;
+
+        attachedExportKeys.add(spec.key);
+        const expPa = buildProductStageMetrics(spec.key, 'PA', paByProduct, !hasMarketFilter);
+
+        for (let m = 0; m < 12; m += 1) {
+          totalPaMetaByMonth[m] += expPa.months[m].effectiveMeta;
+          totalPaRealByMonth[m] += expPa.months[m].baseRealized;
+        }
+
+        paAlreadyRealized += expPa.alreadyRealized;
+        paRemainingCurrent += expPa.remainingCurrentMonth;
+        paRemainingCurrentRep += expPa.remainingCurrentMonthReposicao;
+        paNextMonthProj += expPa.nextMonthProjected;
+        paMetaAnual += expPa.metaAnual;
+
+        exportPaRows.push({
+          stage: 'PA',
+          subLabel: spec.subLabel,
+          exportKey: spec.key,
+          exportMarket: spec.exportCode,
+          alreadyRealized: expPa.alreadyRealized,
+          projectedIncrement: expPa.projectedIncrement,
+          projectedTotal: expPa.projectedTotal,
+          metaAnual: expPa.metaAnual,
+          realizedPct: expPa.realizedPct,
+          projectedPct: expPa.projectedPct,
+          expectedPacePct: expPa.expectedPacePct,
+        });
+      }
+    }
+
+    const hasAnyExportActivity = exportPaRows.some(
+      (r) => r.alreadyRealized > 0 || r.projectedIncrement > 0,
+    );
     const isInactive =
       pi.alreadyRealized === 0 &&
       pi.projectedIncrement === 0 &&
       pa.alreadyRealized === 0 &&
-      pa.projectedIncrement === 0;
+      pa.projectedIncrement === 0 &&
+      !hasAnyExportActivity;
 
     productCards.push({
       produto,
       shortName: shortenProductDisplay(produto),
       pi: {
         stage: 'PI',
+        subLabel: 'HALB',
+        exportKey: null,
+        exportMarket: null,
         alreadyRealized: pi.alreadyRealized,
         projectedIncrement: pi.projectedIncrement,
         projectedTotal: pi.projectedTotal,
@@ -804,6 +1120,9 @@ export function computeProductionProgressReport(params: {
       },
       pa: {
         stage: 'PA',
+        subLabel: 'FERT',
+        exportKey: null,
+        exportMarket: null,
         alreadyRealized: pa.alreadyRealized,
         projectedIncrement: pa.projectedIncrement,
         projectedTotal: pa.projectedTotal,
@@ -812,15 +1131,18 @@ export function computeProductionProgressReport(params: {
         projectedPct: pa.projectedPct,
         expectedPacePct: pa.expectedPacePct,
       },
+      exportPaRows,
       isInactive,
     });
   }
 
-  // Sort active products first (highest combined meta/projected volume), inactive 0%->0% at bottom
+  // Sort active products first (highest combined meta/projected volume including PY/EU), inactive 0%->0% at bottom
   productCards.sort((a, b) => {
     if (a.isInactive !== b.isInactive) return a.isInactive ? 1 : -1;
-    const scoreA = a.pi.metaAnual + a.pa.metaAnual + a.pi.projectedTotal + a.pa.projectedTotal;
-    const scoreB = b.pi.metaAnual + b.pa.metaAnual + b.pi.projectedTotal + b.pa.projectedTotal;
+    const exportScoreA = a.exportPaRows.reduce((s, r) => s + r.metaAnual + r.projectedTotal, 0);
+    const exportScoreB = b.exportPaRows.reduce((s, r) => s + r.metaAnual + r.projectedTotal, 0);
+    const scoreA = a.pi.metaAnual + a.pa.metaAnual + a.pi.projectedTotal + a.pa.projectedTotal + exportScoreA;
+    const scoreB = b.pi.metaAnual + b.pa.metaAnual + b.pi.projectedTotal + b.pa.projectedTotal + exportScoreB;
     if (scoreB !== scoreA) return scoreB - scoreA;
     return a.produto.localeCompare(b.produto, 'pt-BR');
   });
@@ -943,16 +1265,7 @@ export function computeProductionProgressReport(params: {
   // Round chart ceiling cleanly above maxChartPct (100% baseline, or multiples of 10%)
   const roundedCeiling = maxChartPct <= 100 ? 100 : Math.ceil(maxChartPct / 10) * 10;
 
-  // Build unfiltered modal matrices (all products, full base comparison for editing Annual Plan/Projection)
-  const unfilteredPiByProd = aggregateByProductAndMonth(
-    extractStageRows(rows, products, 'PI', { product: '', market: '' }),
-    year,
-  );
-  const unfilteredPaByProd = aggregateByProductAndMonth(
-    extractStageRows(rows, products, 'PA', { product: '', market: '' }),
-    year,
-  );
-
+  // Build unfiltered modal matrices (PI = domestic products; PA = domestic products + Exportação PY & EU)
   const buildModalMatrix = (
     stage: ProgressStage,
     byProd: Map<string, RawMonthlyAccumulator>,
@@ -960,9 +1273,32 @@ export function computeProductionProgressReport(params: {
     const monthlyTotals = new Array<number>(12).fill(0);
     const monthlyBaseTotals = new Array<number>(12).fill(0);
 
-    const productRows = allProductNames.map((produto) => {
-      const raw = byProd.get(produto) ?? createRawMonthlyAccumulator();
-      const manualArr = projectionStore?.[stage]?.[produto];
+    const rowDescriptors: Array<{
+      produto: string;
+      shortName: string;
+      subtitle?: string;
+      exportMarket?: ExportMarketCode | null;
+    }> = domesticModalProductNames.map((produto) => ({
+      produto,
+      shortName: shortenProductDisplay(produto),
+      subtitle: produto,
+      exportMarket: null,
+    }));
+
+    if (stage === 'PA') {
+      for (const spec of PRODUCT_EXPORT_PA_SPECS) {
+        rowDescriptors.push({
+          produto: spec.key,
+          shortName: spec.shortName,
+          subtitle: spec.key,
+          exportMarket: spec.exportCode,
+        });
+      }
+    }
+
+    const productRows = rowDescriptors.map((desc) => {
+      const raw = byProd.get(desc.produto) ?? createRawMonthlyAccumulator();
+      const manualArr = projectionStore?.[stage]?.[desc.produto];
       const months = buildProductMonthBreakdowns(
         raw,
         manualArr,
@@ -980,8 +1316,10 @@ export function computeProductionProgressReport(params: {
             : months[m].basePlanned;
       }
       return {
-        produto,
-        shortName: shortenProductDisplay(produto),
+        produto: desc.produto,
+        shortName: desc.shortName,
+        subtitle: desc.subtitle,
+        exportMarket: desc.exportMarket ?? null,
         months,
         metaAnual,
       };

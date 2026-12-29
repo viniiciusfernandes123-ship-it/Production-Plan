@@ -198,6 +198,7 @@ function ProductStageLine({
   row: ProductProgressStageRow;
 }) {
   const isPi = row.stage === 'PI';
+  const isExportPa = Boolean(row.exportMarket);
   const color = isPi ? '#0070F3' : '#0F766E';
   const tagClass = isPi
     ? 'text-[#0070F3] bg-blue-50 border-blue-200'
@@ -205,21 +206,33 @@ function ProductStageLine({
   const pctClass = isPi ? 'text-[#0070F3]' : 'text-[#0F766E]';
 
   return (
-    <div className="grid grid-cols-[120px_minmax(130px,1.5fr)_116px_100px_100px_104px_100px] items-center gap-3 py-1.5 text-xs tabular-nums">
+    <div
+      className="grid grid-cols-[132px_minmax(140px,1.5fr)_116px_96px_96px_100px_96px] items-center gap-3 py-1.5 text-xs tabular-nums"
+      data-testid={
+        isExportPa
+          ? `product-stage-line-${productKey}-pa-${row.subLabel.toLowerCase()}`
+          : undefined
+      }
+    >
       <div className="flex items-center gap-2 min-w-0">
         <span
           className={`inline-flex items-center justify-center px-1.5 py-0.5 text-[10px] font-bold rounded border shrink-0 ${tagClass}`}
         >
           {row.stage}
         </span>
-        <span className="text-[11px] font-medium text-[#64748B] truncate">
-          {isPi ? 'HALB' : 'FERT'}
+        <span
+          className={`text-[11px] truncate ${
+            isExportPa ? 'font-semibold text-[#0F766E]' : 'font-medium text-[#64748B]'
+          }`}
+          title={row.exportKey ?? undefined}
+        >
+          {row.subLabel}
         </span>
       </div>
 
       <div className="min-w-0">
         <DualProgressBarSvg
-          idSuffix={`prod-${productKey}-${row.stage}`}
+          idSuffix={`prod-${productKey}-${row.stage}-${row.subLabel}`}
           realizedPct={row.realizedPct}
           projectedPct={row.projectedPct}
           expectedPacePct={row.expectedPacePct}
@@ -360,7 +373,7 @@ export function ProductionProgressView({
                 }`}
               >
                 {/* Single aligned header per product card */}
-                <div className="grid grid-cols-[120px_minmax(130px,1.5fr)_116px_100px_100px_104px_100px] items-center gap-3 pb-1.5 mb-1 border-b border-slate-100">
+                <div className="grid grid-cols-[132px_minmax(140px,1.5fr)_116px_96px_96px_100px_96px] items-center gap-3 pb-1.5 mb-1 border-b border-slate-100">
                   <div
                     className="text-[12.5px] font-bold text-[#0F172A] truncate"
                     title={item.produto}
@@ -383,10 +396,17 @@ export function ProductionProgressView({
                   </div>
                 </div>
 
-                {/* Two aligned rows: PI & PA */}
+                {/* Aligned stage rows: PI | HALB, PA | FERT, plus product-specific PA | PY and PA | EU */}
                 <div className="divide-y divide-slate-100/80">
                   <ProductStageLine productKey={`${idx}`} row={item.pi} />
                   <ProductStageLine productKey={`${idx}`} row={item.pa} />
+                  {item.exportPaRows.map((expRow) => (
+                    <ProductStageLine
+                      key={expRow.exportKey ?? expRow.subLabel}
+                      productKey={`${idx}`}
+                      row={expRow}
+                    />
+                  ))}
                 </div>
               </div>
             ))}

@@ -48,7 +48,16 @@ export function AnnualProjectionModal({
   const [draft, setDraft] = useState<DraftGrid>({ PI: {}, PA: {} });
   const [saveError, setSaveError] = useState<string>('');
 
-  // Initialize editable string matrix whenever modal opens or year changes
+  const modalSignature = useMemo(
+    () =>
+      [
+        ...report.modalMatrices.PI.products.map((p) => `PI:${p.produto}`),
+        ...report.modalMatrices.PA.products.map((p) => `PA:${p.produto}`),
+      ].join('|'),
+    [report.modalMatrices],
+  );
+
+  // Initialize editable string matrix whenever modal opens or year/products change
   useEffect(() => {
     if (!open) return;
     setSaveError('');
@@ -67,7 +76,7 @@ export function AnnualProjectionModal({
       }
     }
     setDraft(next);
-  }, [open, report.year, report.allProductNames.join('|')]);
+  }, [open, report.year, modalSignature]);
 
   const stageMatrix = report.modalMatrices[activeStage];
   const refMonthIdx = report.isCurrentSystemYear ? report.refMonthIndex : -1;
@@ -199,13 +208,13 @@ export function AnnualProjectionModal({
 
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-5"
+      className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-3"
       role="dialog"
       aria-modal="true"
       aria-label={`Plano / Projeção Anual ${report.year}`}
       data-testid="annual-projection-modal"
     >
-      <div className="bg-white border border-slate-200 rounded-xl shadow-2xl w-full max-w-[1260px] max-h-[90vh] flex flex-col overflow-hidden">
+      <div className="bg-white border border-slate-200 rounded-xl shadow-2xl w-full max-w-[1380px] max-h-[92vh] flex flex-col overflow-hidden">
         {/* Modal Header */}
         <div className="px-5 py-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3 shrink-0">
           <div>
@@ -305,10 +314,17 @@ export function AnnualProjectionModal({
               Nenhum produto cadastrado ou encontrado na base de produção.
             </div>
           ) : (
-            <table className="w-full border-collapse text-xs tabular-nums min-w-[1080px]">
-              <thead className="sticky top-0 z-10 bg-slate-50 border-b border-slate-200">
+            <table className="w-full table-fixed border-collapse text-xs tabular-nums min-w-[1040px]">
+              <colgroup>
+                <col className="w-[156px]" />
+                {PROGRESS_SHORT_MONTHS.map((mLabel) => (
+                  <col key={mLabel} className="w-[65px]" />
+                ))}
+                <col className="w-[104px]" />
+              </colgroup>
+              <thead className="sticky top-0 z-20 bg-slate-50 border-b border-slate-200">
                 <tr>
-                  <th className="text-left font-semibold text-[#334155] px-3.5 py-2.5 sticky left-0 z-20 bg-slate-50 border-r border-slate-200 min-w-[190px]">
+                  <th className="text-left font-semibold text-[#334155] px-2.5 py-2.5 sticky left-0 z-30 bg-slate-50 border-r border-slate-200">
                     Produto
                   </th>
                   {PROGRESS_SHORT_MONTHS.map((mLabel, mIdx) => {
@@ -317,28 +333,33 @@ export function AnnualProjectionModal({
                     return (
                       <th
                         key={mLabel}
-                        className={`text-right font-semibold px-2 py-2 min-w-[78px] border-r border-slate-100 ${
+                        className={`text-right font-semibold px-1 py-2 border-r border-slate-100 ${
                           isVigente
                             ? 'bg-blue-50/90 text-[#0070F3]'
                             : 'text-[#475569]'
                         }`}
                       >
-                        <div>{mLabel}</div>
+                        <div className="text-[11.5px]">{mLabel}</div>
                         {isVigente && (
-                          <div className="text-[10px] font-semibold text-[#0070F3] leading-tight mt-0.5 whitespace-nowrap">
-                            Vigente (da base)
+                          <div className="text-[9px] font-semibold text-[#0070F3] leading-[1.15] mt-0.5">
+                            Vigente
+                            <span className="block font-normal">(da base)</span>
                           </div>
                         )}
                         {baseTotal > 0 && (
-                          <div className="text-[10px] font-normal text-slate-500 leading-tight mt-0.5 whitespace-nowrap">
-                            Base: {formatPtBrNumber(baseTotal)}
+                          <div
+                            className="text-[9px] font-normal text-slate-500 leading-tight mt-0.5 truncate"
+                            title={`Base: ${formatPtBrNumber(baseTotal)}`}
+                          >
+                            {formatPtBrNumber(baseTotal)}
                           </div>
                         )}
                       </th>
                     );
                   })}
-                  <th className="text-right font-bold text-[#0F172A] px-3 py-2.5 bg-slate-100/80 min-w-[108px]">
-                    Meta Anual (100%)
+                  <th className="text-right font-bold text-[#0F172A] px-2.5 py-2 sticky right-0 z-30 bg-slate-100 border-l border-slate-200 leading-tight">
+                    <div>Meta Anual</div>
+                    <div className="text-[10px] font-semibold text-slate-500">(100%)</div>
                   </th>
                 </tr>
               </thead>
@@ -346,14 +367,34 @@ export function AnnualProjectionModal({
                 {stageMatrix.products.map((row) => {
                   const draftRow = draft[activeStage][row.produto] ?? [];
                   return (
-                    <tr key={row.produto} className="hover:bg-slate-50/70">
+                    <tr
+                      key={row.produto}
+                      className={
+                        row.exportMarket
+                          ? 'bg-teal-50/25 hover:bg-teal-50/45'
+                          : 'hover:bg-slate-50/70'
+                      }
+                    >
                       <td
-                        className="px-3.5 py-2 font-semibold text-[#0F172A] sticky left-0 z-10 bg-white border-r border-slate-200 max-w-[210px] truncate"
+                        className={`px-2.5 py-2 font-semibold text-[#0F172A] sticky left-0 z-10 border-r border-slate-200 truncate ${
+                          row.exportMarket ? 'bg-[#F4FBF9]' : 'bg-white'
+                        }`}
                         title={row.produto}
                       >
-                        {row.shortName}
-                        <div className="text-[10px] font-normal text-slate-400 truncate">
-                          {row.produto}
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="truncate">{row.shortName}</span>
+                          {row.exportMarket && (
+                            <span className="inline-flex items-center px-1 py-0.2 text-[9px] font-bold rounded bg-teal-100 text-[#0F766E] border border-teal-200 shrink-0">
+                              {row.exportMarket}
+                            </span>
+                          )}
+                        </div>
+                        <div
+                          className={`text-[9.5px] font-normal truncate ${
+                            row.exportMarket ? 'text-[#0F766E]/80' : 'text-slate-400'
+                          }`}
+                        >
+                          {row.subtitle ?? row.produto}
                         </div>
                       </td>
                       {row.months.map((mBreakdown, mIdx) => {
@@ -372,7 +413,7 @@ export function AnnualProjectionModal({
                         return (
                           <td
                             key={mIdx}
-                            className={`px-1.5 py-1.5 border-r border-slate-100 align-middle ${
+                            className={`px-1 py-1.5 border-r border-slate-100 align-middle ${
                               isVigente ? 'bg-blue-50/40' : ''
                             }`}
                           >
@@ -384,7 +425,7 @@ export function AnnualProjectionModal({
                               placeholder={autoHint > 0 ? formatPtBrNumber(autoHint) : '0'}
                               onChange={(e) => handleCellChange(row.produto, mIdx, e.target.value)}
                               onBlur={() => handleCellBlur(row.produto, mIdx)}
-                              className={`w-full text-right text-[11.5px] px-1.5 py-1 rounded border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/30 ${
+                              className={`w-full text-right text-[11px] px-1 py-1 rounded border transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500/30 ${
                                 isManual
                                   ? activeStage === 'PI'
                                     ? 'bg-blue-50/60 border-blue-300 font-semibold text-[#0F172A]'
@@ -393,36 +434,40 @@ export function AnnualProjectionModal({
                               }`}
                             />
                             {isVigente && mBreakdown.baseRemainingReposicao > 0 && (
-                              <div className="text-[9.5px] text-amber-700 text-right mt-0.5 whitespace-nowrap">
+                              <div className="text-[9px] text-amber-700 text-right mt-0.5 truncate">
                                 Rep.: {formatPtBrNumber(mBreakdown.baseRemainingReposicao)}
                               </div>
                             )}
                           </td>
                         );
                       })}
-                      <td className="px-3 py-2 text-right font-bold text-[#0F172A] bg-slate-50/70">
+                      <td
+                        className={`px-2.5 py-2 text-right font-bold text-[#0F172A] sticky right-0 z-10 border-l border-slate-200 whitespace-nowrap ${
+                          row.exportMarket ? 'bg-[#ECF8F5]' : 'bg-slate-50'
+                        }`}
+                      >
                         {formatPtBrNumber(computedPreview.productTotals[row.produto] ?? 0)}
                       </td>
                     </tr>
                   );
                 })}
               </tbody>
-              <tfoot className="sticky bottom-0 z-10 bg-slate-100 border-t border-slate-300 font-bold text-[#0F172A]">
+              <tfoot className="sticky bottom-0 z-20 bg-slate-100 border-t border-slate-300 font-bold text-[#0F172A]">
                 <tr>
-                  <td className="px-3.5 py-2.5 sticky left-0 z-20 bg-slate-100 border-r border-slate-200">
+                  <td className="px-2.5 py-2.5 sticky left-0 z-30 bg-slate-100 border-r border-slate-200 truncate">
                     Total {activeStage} (Doses)
                   </td>
                   {computedPreview.monthlyTotals.map((total, mIdx) => (
                     <td
                       key={mIdx}
-                      className={`px-2 py-2.5 text-right border-r border-slate-200/70 ${
+                      className={`px-1 py-2.5 text-right text-[11px] border-r border-slate-200/70 truncate ${
                         mIdx === refMonthIdx ? 'bg-blue-100/70 text-[#0070F3]' : ''
                       }`}
                     >
                       {formatPtBrNumber(total)}
                     </td>
                   ))}
-                  <td className="px-3 py-2.5 text-right text-[13px] text-[#0F172A] bg-slate-200/70">
+                  <td className="px-2.5 py-2.5 text-right text-[12.5px] text-[#0F172A] sticky right-0 z-30 bg-slate-200 border-l border-slate-300 whitespace-nowrap">
                     {formatPtBrNumber(computedPreview.grandTotal)}
                   </td>
                 </tr>

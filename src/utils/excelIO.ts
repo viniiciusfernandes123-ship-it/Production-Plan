@@ -38,8 +38,8 @@ function formatExcelCellValue(cell: XLSX.CellObject | undefined, key: PlanFieldK
 }
 
 /**
- * Lê arquivo .xlsx, .xls ou .csv mantendo exatamente o mapeamento das 36 colunas
- * e preservando zeros à esquerda em ordens, lotes e SKUs.
+ * Lê arquivo .xlsx, .xls ou .csv mantendo exatamente o mapeamento das 37 colunas
+ * (com compatibilidade retroativa para planilhas antigas de 36 colunas) e preservando zeros à esquerda.
  */
 export async function parseExcelFile(file: File): Promise<{
   rows: Partial<PlanRowFields>[];
@@ -101,8 +101,15 @@ export async function parseExcelFile(file: File): Promise<{
     }
   }
 
-  // Fallback posicional caso nenhuma coluna tenha cabeçalho reconhecido e a planilha possua até 36 colunas
+  // Fallback posicional caso nenhuma coluna tenha cabeçalho reconhecido
+  // Compatibilidade retroativa: se o arquivo antigo sem cabeçalho tiver exatamente 36 colunas,
+  // pula a coluna "biorreatorImpactadoPi" deixando-a vazia sem deslocar as colunas 31–36.
   const usePositional = matchedColumns === 0;
+  const totalSheetCols = range.e.c - range.s.c + 1;
+  const positionalColumns =
+    usePositional && totalSheetCols === PLAN_COLUMNS.length - 1
+      ? PLAN_COLUMNS.filter((c) => c.key !== 'biorreatorImpactadoPi')
+      : PLAN_COLUMNS;
   const startDataRow = usePositional ? headerRowIdx : headerRowIdx + 1;
 
   const rows: Partial<PlanRowFields>[] = [];
@@ -112,7 +119,7 @@ export async function parseExcelFile(file: File): Promise<{
 
     for (let c = range.s.c; c <= range.e.c; c++) {
       const idx = c - range.s.c;
-      const key = usePositional ? PLAN_COLUMNS[idx]?.key ?? null : colKeyByIndex[idx];
+      const key = usePositional ? positionalColumns[idx]?.key ?? null : colKeyByIndex[idx];
       if (!key) continue;
 
       const addr = XLSX.utils.encode_cell({ r, c });
@@ -129,10 +136,10 @@ export async function parseExcelFile(file: File): Promise<{
   }
 
   const finalMatchedCount = usePositional
-    ? Math.min(PLAN_COLUMNS.length, range.e.c - range.s.c + 1)
+    ? Math.min(positionalColumns.length, totalSheetCols)
     : matchedColumns;
   const finalLabels = usePositional
-    ? PLAN_COLUMNS.slice(0, finalMatchedCount).map((c) => c.label)
+    ? positionalColumns.slice(0, finalMatchedCount).map((c) => c.label)
     : matchedHeaderLabels;
 
   return {
@@ -145,8 +152,8 @@ export async function parseExcelFile(file: File): Promise<{
 }
 
 /**
- * Exporta o plano completo (ou filtrado) para .xlsx preservando TODAS as 36 colunas
- * exatamente na sequência original e forçando formato texto ('@') nas colunas com zeros à esquerda.
+ * Exporta o plano completo (ou filtrado) para .xlsx preservando TODAS as 37 colunas
+ * exatamente na sequência oficial e forçando formato texto ('@') nas colunas com zeros à esquerda.
  */
 export function exportPlanToExcel(rows: PlanRow[], filename?: string): void {
   const header = PLAN_COLUMNS.map((c) => c.label);
@@ -179,7 +186,7 @@ export function exportPlanToExcel(rows: PlanRow[], filename?: string): void {
     wch: Math.max(12, Math.round(c.defaultWidth / 7.5)),
   }));
 
-  // Ativa AutoFilter nas 36 colunas
+  // Ativa AutoFilter nas 37 colunas
   const lastCol = XLSX.utils.encode_col(PLAN_COLUMNS.length - 1);
   ws['!autofilter'] = { ref: `A1:${lastCol}${Math.max(1, rows.length + 1)}` };
 
@@ -195,7 +202,7 @@ export function exportPlanToExcel(rows: PlanRow[], filename?: string): void {
 }
 
 /**
- * Baixa modelo Excel vazio apenas com os 36 cabeçalhos oficiais e colunas de código em formato texto.
+ * Baixa modelo Excel vazio apenas com os 37 cabeçalhos oficiais e colunas de código em formato texto.
  */
 export function exportTemplateExcel(): void {
   exportPlanToExcel([], 'modelo_gestao_do_plano_pcp.xlsx');

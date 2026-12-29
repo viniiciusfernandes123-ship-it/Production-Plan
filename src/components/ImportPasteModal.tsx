@@ -165,7 +165,7 @@ export function ImportPasteModal({
       }
       setSourceInfo(
         `${mapped.rows.length} linha(s) detectada(s) · ${
-          mapped.detectedHeader ? 'cabeçalho identificado automaticamente' : 'mapeado pela sequência das 36 colunas'
+          mapped.detectedHeader ? 'cabeçalho identificado automaticamente' : 'mapeado pela sequência das 37 colunas'
         }`,
       );
     } catch (err) {
@@ -244,7 +244,7 @@ export function ImportPasteModal({
                 <div className="text-sm text-emerald-950">
                   <p className="font-semibold">Importação aplicada com sucesso</p>
                   <p className="text-xs text-emerald-800 mt-1">
-                    Todos os registros foram gravados mantendo as 36 colunas oficiais e o identificador único interno de cada linha.
+                    Todos os registros foram gravados mantendo as 37 colunas oficiais e o identificador único interno de cada linha.
                   </p>
                 </div>
               </div>
@@ -337,7 +337,7 @@ export function ImportPasteModal({
                 className="flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 hover:bg-blue-50 rounded transition-colors cursor-pointer whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
-                Baixar modelo 36 colunas
+                Baixar modelo 37 colunas
               </button>
             </div>
 
@@ -357,7 +357,7 @@ export function ImportPasteModal({
                     Arraste seu arquivo Excel aqui ou selecione do computador
                   </p>
                   <p className="text-xs text-slate-500 mt-1">
-                    Suporta .xlsx, .xls e .csv com as 36 colunas ou apenas parte delas (com cabeçalho).
+                    Suporta .xlsx, .xls e .csv com as 37 colunas (ou planilhas anteriores de 36 colunas com cabeçalho).
                   </p>
                   <input
                     ref={fileInputRef}
