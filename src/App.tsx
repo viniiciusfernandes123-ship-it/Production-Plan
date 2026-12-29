@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, type User } from 'firebase/auth';
 import {
+  AlertOctagon,
+  BarChart3,
+  ChevronDown,
   Cloud,
   Copy,
   Download,
   FileSpreadsheet,
   FileUp,
+  GitFork,
   LogIn,
   LogOut,
   Package,
@@ -15,6 +19,7 @@ import {
   Search,
   ShieldAlert,
   ShieldCheck,
+  Table2,
   Trash2,
   Users,
   X,
@@ -25,9 +30,11 @@ import {
   type ColumnFilter,
   type ColumnFilters,
   type ImportPreviewSummary,
+  type MixedOrderExportMarket,
   type PlanFieldKey,
   type PlanRow,
   type PlanRowFields,
+  type PlanRowUpdatePatch,
   type ProductCatalogEntry,
   type SortConfig,
 } from './types/plan';
@@ -51,6 +58,7 @@ import type {
 } from './types/sapPaImport';
 import {
   auth,
+  FirestoreOperationError,
   registerWithCorporateEmail,
   reloadCurrentUserVerification,
   resendVerificationEmail,
@@ -73,6 +81,7 @@ import {
   batchUpsertWorkspaceRows,
   countWorkspaceRowsOnServer,
   createWorkspaceRow,
+  deleteAndUnlinkWorkspaceRows,
   deleteWorkspaceProduct,
   deleteWorkspaceRow,
   detectBatchWorkspaceConflict,
@@ -87,7 +96,7 @@ import {
   subscribeWorkspaceRows,
   subscribeWorkspaceSapImportHistory,
   subscribeWorkspaceSapPaImportHistory,
-  updateWorkspaceRowWithConflictCheck,
+  updateLinkedWorkspaceRowsWithConflictCheck,
 } from './services/planRepository';
 import { exportPlanToExcel } from './utils/excelIO';
 import {
@@ -100,7 +109,6 @@ import {
   applyEmptyDefaultsAndConversions,
   buildDemoRows,
   buildPiBatchGroups,
-  computeCellUpdatePatch,
   countActiveColumnFilters,
   createEmptyFields,
   createEmptyRow,
@@ -116,20 +124,43 @@ import {
   normalizeCellString,
   type ProductConflictItem,
 } from './utils/planLogic';
+import {
+  buildUnlinkMixedOrderPatch,
+  computeDeduplicatedPiMetrics,
+  computeMixedOrderLinkedCellUpdate,
+  computeMixedOrderTotalUpdate,
+  createLinkedMixedOrderRows,
+  expandBatchPatchesWithMixedOrderSync,
+  findMixedOrderSibling,
+  isMixedOrderRow,
+} from './utils/mixedOrderLogic';
 import { AccessManagementModal } from './components/AccessManagementModal';
 import { BulkAddRowsModal } from './components/BulkAddRowsModal';
 import {
   CorporateLoginCard,
   EmailVerificationCard,
 } from './components/CorporateLoginCard';
+import {
+  AdjustMixedOrderTotalModal,
+  CreateMixedOrderModal,
+} from './components/CreateMixedOrderModal';
 import { ImportPasteModal } from './components/ImportPasteModal';
 import { MixedOrderModal } from './components/MixedOrderModal';
 import { PeriodFilterBar } from './components/PeriodFilterBar';
 import { PlanSpreadsheet } from './components/PlanSpreadsheet';
 import { ProductCatalogModal } from './components/ProductCatalogModal';
+import { ProductionDashboard } from './components/ProductionDashboard';
 import { SapImportModal } from './components/SapImportModal';
 import { SapPaImportModal } from './components/SapPaImportModal';
 import { SyncConflictModal } from './components/SyncConflictModal';
+import { ErrorAlertModal } from './components/ErrorAlertModal';
+import { ErrorHistoryModal } from './components/ErrorHistoryModal';
+import {
+  installGlobalErrorListeners,
+  openErrorHistoryModal,
+  reportAppError,
+  useErrorMonitor,
+} from './services/errorMonitor';
 import {
   applyPeriodFilter,
   countActivePeriodFilters,
@@ -149,7 +180,11 @@ import {
   buildSapPaImportHistoryRecord,
 } from './utils/sapPaImportLogic';
 import {
+  classifyFirestoreWriteError,
+  dedupeRowsById,
   deriveSyncStatus,
+  mergeLiveRowsWithPendingPatches,
+  mergeUpsertedRowsById,
   validateMigrationRows,
   type RowEditConflict,
 } from './utils/syncLogic';
@@ -157,10 +192,21 @@ import type { BatchRowPatch } from './utils/spreadsheetGridLogic';
 
 interface UndoEntry {
   label: string;
-  updates: { id: string; prevPatch: Partial<PlanRowFields> }[];
+  updates: { id: string; prevPatch: PlanRowUpdatePatch }[];
+}
+
+interface FailedSaveAction {
+  message: string;
+  contextLabel: string;
+  retrying?: boolean;
+  retry: () => Promise<void>;
+  discard: () => void;
 }
 
 function getFirebaseErrorCode(err: unknown): string {
+  if (err instanceof FirestoreOperationError) {
+    return err.code;
+  }
   if (typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string') {
     return (err as { code: string }).code;
   }
@@ -209,13 +255,30 @@ function formatFriendlyError(err: unknown, fallback: string): string {
   if (lower.includes('auth/network-request-failed')) {
     return 'Não foi possível conectar ao serviço de autenticação. Verifique sua conexão com a internet e tente novamente.';
   }
-  if (lower.includes('permission') || lower.includes('insufficient')) {
+  const writeErrorKind = classifyFirestoreWriteError(code, msg);
+  if (writeErrorKind === 'version_conflict') {
+    return 'Conflito de versão detectado durante atualização simultânea no servidor. Sua alteração não foi descartada — clique em "Tentar novamente" para enviar sobre a versão mais recente.';
+  }
+  if (writeErrorKind === 'permission') {
+    if (err instanceof FirestoreOperationError && err.path?.startsWith('workspacePlanRows')) {
+      return 'Permissão negada ao gravar no banco de dados. Sua alteração não foi gravada — verifique sua sessão/perfil e clique em "Tentar novamente" ou descarte.';
+    }
     return PERMISSION_DENIED_MESSAGE;
   }
-  return msg;
+  if (writeErrorKind === 'network') {
+    return 'Falha de conexão com o banco de dados. Sua alteração não foi salva — verifique sua conexão e clique em "Tentar novamente".';
+  }
+  if (writeErrorKind === 'not_found') {
+    return 'O registro não foi encontrado na base compartilhada (pode ter sido removido por outro usuário).';
+  }
+  if (writeErrorKind === 'invalid_argument') {
+    return 'Um ou mais valores excedem o formato ou tamanho permitido para este campo.';
+  }
+  return err instanceof FirestoreOperationError ? fallback : msg;
 }
 
 export default function App() {
+  const { history: sessionErrorHistory } = useErrorMonitor();
   const [authReady, setAuthReady] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [accessStatus, setAccessStatus] = useState<AccessStatus>('loading');
@@ -244,6 +307,7 @@ export default function App() {
   const [rowsFromCache, setRowsFromCache] = useState(false);
   const [connectionLost, setConnectionLost] = useState(false);
   const [saveErrorDetail, setSaveErrorDetail] = useState('');
+  const [failedSaveAction, setFailedSaveAction] = useState<FailedSaveAction | null>(null);
   const [lastSyncedAtMs, setLastSyncedAtMs] = useState<number | null>(null);
   const [pendingConflict, setPendingConflict] = useState<{
     conflict: RowEditConflict;
@@ -251,6 +315,7 @@ export default function App() {
   } | null>(null);
   const [resolvingConflict, setResolvingConflict] = useState(false);
 
+  const [activeTab, setActiveTab] = useState<'plan' | 'dashboard'>('plan');
   const [periodFilter, setPeriodFilter] = useState<PeriodFilter>(DEFAULT_PERIOD_FILTER);
   const [globalSearch, setGlobalSearch] = useState('');
   const [filters, setFilters] = useState<ColumnFilters>({});
@@ -260,6 +325,9 @@ export default function App() {
     loadColumnWidths(),
   );
 
+  const [showNewRowMenu, setShowNewRowMenu] = useState(false);
+  const [showCreateMixedOrderModal, setShowCreateMixedOrderModal] = useState(false);
+  const [adjustMixedTotalRowId, setAdjustMixedTotalRowId] = useState<string | null>(null);
   const [showBulkAddModal, setShowBulkAddModal] = useState(false);
   const [showProductsModal, setShowProductsModal] = useState(false);
   const [showSapImportModal, setShowSapImportModal] = useState(false);
@@ -275,6 +343,7 @@ export default function App() {
     conflicts: ProductConflictItem[];
   } | null>(null);
 
+  const newRowMenuRef = useRef<HTMLDivElement | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const widthsTimerRef = useRef<number | null>(null);
   const rowsRef = useRef<PlanRow[]>(rows);
@@ -282,6 +351,59 @@ export default function App() {
   const productsRef = useRef<ProductCatalogEntry[]>(products);
   productsRef.current = products;
   const undoStackRef = useRef<UndoEntry[]>([]);
+  // Protects in-flight or failed unsaved edits from being silently overwritten by incoming onSnapshot events
+  const pendingUnsavedPatchesRef = useRef<Map<string, PlanRowUpdatePatch>>(new Map());
+
+  const trackPendingPatches = useCallback(
+    (entries: Array<{ id: string; patch: PlanRowUpdatePatch }>) => {
+      for (const { id, patch } of entries) {
+        const current = pendingUnsavedPatchesRef.current.get(id) ?? {};
+        pendingUnsavedPatchesRef.current.set(id, { ...current, ...patch });
+      }
+    },
+    [],
+  );
+
+  const releasePendingPatches = useCallback(
+    (entries: Array<{ id: string; patch: PlanRowUpdatePatch }>) => {
+      for (const { id, patch } of entries) {
+        const current = pendingUnsavedPatchesRef.current.get(id);
+        if (!current) continue;
+        const next: PlanRowUpdatePatch = { ...current };
+        for (const k of Object.keys(patch) as (keyof PlanRowUpdatePatch)[]) {
+          if (next[k] === patch[k]) {
+            delete next[k];
+          }
+        }
+        if (Object.keys(next).length === 0) {
+          pendingUnsavedPatchesRef.current.delete(id);
+        } else {
+          pendingUnsavedPatchesRef.current.set(id, next);
+        }
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!showNewRowMenu) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (newRowMenuRef.current && !newRowMenuRef.current.contains(event.target as Node)) {
+        setShowNewRowMenu(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setShowNewRowMenu(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [showNewRowMenu]);
 
   const permissions = useMemo(
     () => getRolePermissions(currentAccess?.role ?? null, Boolean(currentAccess?.active)),
@@ -338,8 +460,10 @@ export default function App() {
     setRowsFromCache(false);
     setConnectionLost(false);
     setSaveErrorDetail('');
+    setFailedSaveAction(null);
     setLastSyncedAtMs(null);
     undoStackRef.current = [];
+    pendingUnsavedPatchesRef.current.clear();
     setShowBulkAddModal(false);
     setShowProductsModal(false);
     setShowSapImportModal(false);
@@ -363,9 +487,17 @@ export default function App() {
     setPendingConflict(null);
   }, []);
 
-  const requirePermission = useCallback((allowed: boolean): boolean => {
+  const requirePermission = useCallback((allowed: boolean, operationLabel?: string): boolean => {
     if (!allowed) {
       setErrorBanner(PERMISSION_DENIED_MESSAGE);
+      reportAppError({
+        error: { code: 'permission-denied', message: PERMISSION_DENIED_MESSAGE },
+        categoryHint: 'permission_denied',
+        operation: operationLabel ?? 'Executar operação protegida',
+        description: PERMISSION_DENIED_MESSAGE,
+        location: 'Controle de acesso (RBAC)',
+        componentOrFunction: 'requirePermission',
+      });
       return false;
     }
     return true;
@@ -406,6 +538,11 @@ export default function App() {
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('offline', handleOffline);
     };
+  }, []);
+
+  // Install global uncaught error & unhandled rejection monitoring
+  useEffect(() => {
+    return installGlobalErrorListeners();
   }, []);
 
   // Test Firestore connection once on mount
@@ -463,7 +600,17 @@ export default function App() {
         }
       } catch (err) {
         if (cancelled) return;
-        setErrorBanner(formatFriendlyError(err, 'Erro ao validar administrador inicial.'));
+        const msg = formatFriendlyError(err, 'Erro ao validar administrador inicial.');
+        setErrorBanner(msg);
+        reportAppError({
+          error: err,
+          categoryHint: 'permission_denied',
+          operation: 'Validar administrador inicial',
+          description: msg,
+          location: 'Autenticação e controle de acesso',
+          componentOrFunction: 'startAccessWatch',
+          firestorePath: 'authorizedUsers',
+        });
       }
       if (cancelled) return;
 
@@ -517,7 +664,18 @@ export default function App() {
           setCurrentAccess(null);
           setAccessStatus('unauthorized');
           setLoading(false);
-          setErrorBanner(formatFriendlyError(err, 'Erro ao verificar autorização do usuário.'));
+          const msg = formatFriendlyError(err, 'Erro ao verificar autorização do usuário.');
+          setErrorBanner(msg);
+          reportAppError({
+            error: err,
+            categoryHint: 'permission_denied',
+            operation: 'Verificar permissões de acesso do usuário',
+            description: msg,
+            location: 'Controle de acesso (authorizedUsers)',
+            componentOrFunction: 'subscribeCurrentUserAccess',
+            firestorePath: 'authorizedUsers',
+            retry: () => setAccessRetryNonce((n) => n + 1),
+          });
         },
       );
     }
@@ -549,8 +707,12 @@ export default function App() {
     const unsubRows = subscribeWorkspaceRows(
       ({ rows: liveRows, fromCache, hasPendingWrites }) => {
         if (cancelled) return;
-        setRows(liveRows);
-        rowsRef.current = liveRows;
+        const mergedRows = mergeLiveRowsWithPendingPatches(
+          liveRows,
+          pendingUnsavedPatchesRef.current,
+        );
+        setRows(mergedRows);
+        rowsRef.current = mergedRows;
         setRowsFromCache(fromCache);
         setRowsHasPendingWrites(hasPendingWrites);
         setConnectionLost(false);
@@ -604,11 +766,24 @@ export default function App() {
         if (cancelled) return;
         setLoading(false);
         const msg = err instanceof Error ? err.message.toLowerCase() : '';
+        const friendly = formatFriendlyError(err, 'Erro ao sincronizar o plano na nuvem.');
         if (msg.includes('unavailable') || msg.includes('offline') || msg.includes('network')) {
           setConnectionLost(true);
         } else {
-          setErrorBanner(formatFriendlyError(err, 'Erro ao sincronizar o plano na nuvem.'));
+          setErrorBanner(friendly);
         }
+        reportAppError({
+          error: err,
+          categoryHint:
+            msg.includes('unavailable') || msg.includes('offline') || msg.includes('network')
+              ? 'connection_error'
+              : 'sync_error',
+          operation: 'Sincronizar plano de produção em tempo real',
+          description: friendly,
+          location: 'Sincronização em tempo real (workspacePlanRows)',
+          componentOrFunction: 'subscribeWorkspaceRows',
+          firestorePath: 'workspacePlanRows',
+        });
       },
     );
 
@@ -637,12 +812,28 @@ export default function App() {
             initialProducts,
           ).catch((seedErr) => {
             console.error('Product seed error:', seedErr);
+            reportAppError({
+              error: seedErr,
+              categoryHint: 'save_error',
+              operation: 'Inicializar catálogo padrão de produtos',
+              location: 'Catálogo de produtos (workspaceProducts)',
+              componentOrFunction: 'batchSeedWorkspaceProducts',
+              firestorePath: 'workspaceProducts',
+            });
           });
         }
       },
       (err) => {
         if (cancelled) return;
         console.error('Workspace products sync error:', err);
+        reportAppError({
+          error: err,
+          categoryHint: 'sync_error',
+          operation: 'Sincronizar catálogo de produtos',
+          location: 'Catálogo de produtos (workspaceProducts)',
+          componentOrFunction: 'subscribeWorkspaceProducts',
+          firestorePath: 'workspaceProducts',
+        });
       },
     );
 
@@ -706,6 +897,11 @@ export default function App() {
     [periodFilteredRows, filters, sort, globalSearch],
   );
 
+  const visiblePiMetrics = useMemo(
+    () => computeDeduplicatedPiMetrics(visibleRows),
+    [visibleRows],
+  );
+
   const activeFilterCount = useMemo(
     () =>
       countActivePeriodFilters(periodFilter) +
@@ -745,7 +941,7 @@ export default function App() {
   const handleAddEmptyRow = async () => {
     if (!requirePermission(permissionsRef.current.canCreateRows) || !user) return;
     const newRow = createNewPlanRow(nextRowOrder);
-    setRows((prev) => [...prev, newRow]);
+    setRows((prev) => mergeUpsertedRowsById(prev, [newRow]));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -764,6 +960,18 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao salvar nova linha na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Adicionar nova linha ao plano',
+        description: msg,
+        location: 'Barra de ferramentas — Nova linha',
+        componentOrFunction: 'handleAddEmptyRow',
+        affectedRecordIds: [newRow.id],
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: handleAddEmptyRow,
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -774,7 +982,7 @@ export default function App() {
     if (entries.length === 0) return;
     const created = entries.map((fields, i) => createNewPlanRow(nextRowOrder + i, fields));
     const createdIds = new Set(created.map((r) => r.id));
-    setRows((prev) => [...prev, ...created]);
+    setRows((prev) => mergeUpsertedRowsById(prev, created));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -793,6 +1001,18 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao adicionar linhas na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: `Adicionar ${created.length} linha(s) em massa`,
+        description: msg,
+        location: 'Inclusão em massa (BulkAddRowsModal)',
+        componentOrFunction: 'handleBulkAddRows',
+        affectedRecordIds: created.map((r) => r.id),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: () => handleBulkAddRows(entries),
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -808,7 +1028,7 @@ export default function App() {
       createMixedOrderRow(sourceRow, nextRowOrder + i, dest),
     );
     const createdIds = new Set(created.map((r) => r.id));
-    setRows((prev) => [...prev, ...created]);
+    setRows((prev) => mergeUpsertedRowsById(prev, created));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -829,18 +1049,250 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao salvar destinos da ordem mista na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'mixed_order_error',
+        operation: 'Salvar destinos adicionais da Ordem Mista',
+        description: msg,
+        location: 'Ordem Mista (MixedOrderModal)',
+        componentOrFunction: 'handleCreateMixedOrderDestinations',
+        affectedRecordIds: [sourceRow.id, ...created.map((r) => r.id)],
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: () => handleCreateMixedOrderDestinations(sourceRow, destinations),
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
   };
 
-  const pushUndoEntry = useCallback((label: string, updates: { id: string; prevPatch: Partial<PlanRowFields> }[]) => {
-    if (updates.length === 0) return;
-    undoStackRef.current.push({ label, updates });
-    if (undoStackRef.current.length > 30) {
-      undoStackRef.current.shift();
+  const handleCreateLinkedMixedOrder = async (draft: {
+    produto: string;
+    biorreator: string;
+    dataEnvasePi: string;
+    exportMarket: MixedOrderExportMarket;
+    totalPiDoses: string;
+    exportPiDoses: string;
+    skuPaExportOverride?: string;
+    skuPaNationalOverride?: string;
+  }) => {
+    if (!requirePermission(permissionsRef.current.canCreateRows, 'Criar Ordem Mista') || !user) return;
+    let exportRow: PlanRow;
+    let nationalRow: PlanRow;
+    try {
+      const built = createLinkedMixedOrderRows({
+        ...draft,
+        startRowOrder: nextRowOrder,
+        products: productsRef.current,
+      });
+      exportRow = built.exportRow;
+      nationalRow = built.nationalRow;
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao calcular as linhas vinculadas da Ordem Mista.';
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'mixed_order_error',
+        operation: `Criar Ordem Mista (${draft.exportMarket} + BR)`,
+        description: msg,
+        location: 'Modal Nova Ordem Mista',
+        componentOrFunction: 'createLinkedMixedOrderRows',
+        unsavedChanges: true,
+      });
+      throw err;
     }
-  }, []);
+    const created = [exportRow, nationalRow];
+    const createdIds = new Set(created.map((r) => r.id));
+    setRows((prev) => mergeUpsertedRowsById(prev, created));
+    setSavingCount((c) => c + 1);
+    setSaveErrorDetail('');
+    try {
+      await batchUpsertWorkspaceRows(user.uid, user.email ?? '', created, []);
+      setLastSyncedAtMs(Date.now());
+      logAudit({
+        action: 'mixed_order_create',
+        targetType: 'plan_row',
+        targetId: exportRow.id,
+        targetLabel: `${draft.produto} (${draft.exportMarket} + BR)`,
+        summary: `Ordem Mista criada (${draft.exportMarket}: ${formatIntegerWithThousandDots(exportRow.planoVolumePiDoses)} doses · BR: ${formatIntegerWithThousandDots(nationalRow.planoVolumePiDoses)} doses).`,
+      });
+      notify(
+        `Ordem Mista criada: Exportação (${draft.exportMarket}) ${formatIntegerWithThousandDots(exportRow.planoVolumePiDoses)} doses · Nacional (BR) ${formatIntegerWithThousandDots(nationalRow.planoVolumePiDoses)} doses.`,
+      );
+    } catch (err) {
+      setRows((prev) => prev.filter((r) => !createdIds.has(r.id)));
+      const msg = formatFriendlyError(err, 'Erro ao salvar Ordem Mista na nuvem.');
+      setSaveErrorDetail(msg);
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'mixed_order_error',
+        operation: `Criar Ordem Mista (${draft.produto} — ${draft.exportMarket} + BR)`,
+        description: msg,
+        location: 'Modal Nova Ordem Mista',
+        componentOrFunction: 'handleCreateLinkedMixedOrder',
+        affectedRecordIds: [exportRow.id, nationalRow.id],
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: () => handleCreateLinkedMixedOrder(draft),
+      });
+    } finally {
+      setSavingCount((c) => Math.max(0, c - 1));
+    }
+  };
+
+  const handleAdjustMixedOrderTotal = async (
+    exportRow: PlanRow,
+    nationalRow: PlanRow,
+    newTotalDoses: string,
+  ) => {
+    if (!requirePermission(permissionsRef.current.canEditCells) || !user) return;
+    const result = computeMixedOrderTotalUpdate(exportRow, nationalRow, newTotalDoses);
+    if (!result.ok || !result.exportPatch || !result.nationalPatch) {
+      const msg = result.error ?? 'Não foi possível ajustar o volume total da Ordem Mista.';
+      setErrorBanner(msg);
+      reportAppError({
+        error: new Error(msg),
+        categoryHint: 'calculation_error',
+        operation: 'Calcular ajuste de volume total da Ordem Mista',
+        description: msg,
+        location: 'Ordem Mista — Ajuste de volume total',
+        componentOrFunction: 'handleAdjustMixedOrderTotal',
+        affectedRecordIds: [exportRow.id, nationalRow.id],
+      });
+      return;
+    }
+
+    const buildPrev = (row: PlanRow, patch: PlanRowUpdatePatch): PlanRowUpdatePatch => {
+      const prev: PlanRowUpdatePatch = {};
+      for (const k of Object.keys(patch) as (keyof PlanRowUpdatePatch)[]) {
+        const prevVal = row[k] ?? '';
+        const nextVal = patch[k] ?? '';
+        if (prevVal !== nextVal) {
+          (prev as Record<string, string>)[k] = prevVal;
+        }
+      }
+      return prev;
+    };
+
+    const exportPrev = buildPrev(exportRow, result.exportPatch);
+    const nationalPrev = buildPrev(nationalRow, result.nationalPatch);
+    const undoEntries = [
+      { id: exportRow.id, prevPatch: exportPrev },
+      { id: nationalRow.id, prevPatch: nationalPrev },
+    ];
+
+    const userEmail = user.email ?? '';
+    const linkedUpdates = [
+      {
+        rowId: exportRow.id,
+        patch: result.exportPatch,
+        baseFields: extractFields(exportRow),
+        expectedUpdatedAtMs: exportRow.updatedAtMs,
+      },
+      {
+        rowId: nationalRow.id,
+        patch: result.nationalPatch,
+        baseFields: extractFields(nationalRow),
+        expectedUpdatedAtMs: nationalRow.updatedAtMs,
+      },
+    ];
+
+    const applyOptimisticTotal = () => {
+      setRows((prev) => {
+        const next = prev.map((r) => {
+          if (r.id === exportRow.id) return { ...r, ...result.exportPatch };
+          if (r.id === nationalRow.id) return { ...r, ...result.nationalPatch };
+          return r;
+        });
+        rowsRef.current = next;
+        return next;
+      });
+    };
+
+    const revertTotal = () => {
+      setRows((prev) => {
+        const next = prev.map((r) => {
+          if (r.id === exportRow.id) return { ...r, ...exportPrev };
+          if (r.id === nationalRow.id) return { ...r, ...nationalPrev };
+          return r;
+        });
+        rowsRef.current = next;
+        return next;
+      });
+    };
+
+    const executeTotalSave = async () => {
+      applyOptimisticTotal();
+      setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
+      setFailedSaveAction(null);
+      try {
+        await updateLinkedWorkspaceRowsWithConflictCheck({
+          userEmail,
+          updates: linkedUpdates,
+        });
+        pushUndoEntry('ajuste de volume total da Ordem Mista', undoEntries);
+        setLastSyncedAtMs(Date.now());
+        setErrorBanner('');
+        logAudit({
+          action: 'cell_edit',
+          targetType: 'plan_row',
+          targetId: exportRow.id,
+          targetLabel: `${exportRow.produto || exportRow.id} · Ordem Mista`,
+          summary: `Volume total da Ordem Mista ajustado para ${formatIntegerWithThousandDots(String(result.totalDoses))} doses (Nacional recalculado para ${formatIntegerWithThousandDots(String(result.nationalDoses))} doses).`,
+        });
+        notify(
+          `Volume total ajustado: ${formatIntegerWithThousandDots(String(result.totalDoses))} doses (Nacional: ${formatIntegerWithThousandDots(String(result.nationalDoses))} doses).`,
+        );
+      } catch (err) {
+        const msg = formatFriendlyError(err, 'Erro ao ajustar volume total da Ordem Mista.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
+        setFailedSaveAction({
+          message: msg,
+          contextLabel: 'Ajuste de volume total da Ordem Mista',
+          retry: executeTotalSave,
+          discard: () => {
+            revertTotal();
+            setFailedSaveAction(null);
+            setSaveErrorDetail('');
+            setErrorBanner('');
+          },
+        });
+        reportAppError({
+          error: err,
+          categoryHint: 'mixed_order_error',
+          operation: 'Ajustar volume total da Ordem Mista',
+          description: msg,
+          location: 'Ordem Mista — Volume total PI',
+          componentOrFunction: 'handleAdjustMixedOrderTotal',
+          affectedRecordIds: [exportRow.id, nationalRow.id],
+          firestorePath: 'workspacePlanRows',
+          unsavedChanges: true,
+          retry: executeTotalSave,
+        });
+      } finally {
+        setSavingCount((c) => Math.max(0, c - 1));
+      }
+    };
+
+    await executeTotalSave();
+  };
+
+  const pushUndoEntry = useCallback(
+    (label: string, updates: { id: string; prevPatch: PlanRowUpdatePatch }[]) => {
+      if (updates.length === 0) return;
+      undoStackRef.current.push({ label, updates });
+      if (undoStackRef.current.length > 30) {
+        undoStackRef.current.shift();
+      }
+    },
+    [],
+  );
 
   const applyCellPatch = useCallback(
     async (
@@ -851,141 +1303,347 @@ export default function App() {
     ) => {
       if (!requirePermission(permissionsRef.current.canEditCells) || !user) return;
       const targetRow = rowsRef.current.find((r) => r.id === rowId);
-      const baseFields: Partial<PlanRowFields> = targetRow ? extractFields(targetRow) : {};
-      const expectedUpdatedAtMs = targetRow?.updatedAtMs;
-      const patch: Partial<PlanRowFields> = targetRow
-        ? computeCellUpdatePatch(targetRow, key, value, productsRef.current, options)
-        : { [key]: normalizeCellString(value, key) };
-      const prevPatch: Partial<PlanRowFields> = {};
-      if (targetRow) {
-        for (const k of Object.keys(patch) as PlanFieldKey[]) {
-          if ((targetRow[k] ?? '') !== (patch[k] ?? '')) {
-            prevPatch[k] = targetRow[k] ?? '';
+      if (!targetRow) return;
+
+      const linkedResult = computeMixedOrderLinkedCellUpdate({
+        row: targetRow,
+        allRows: rowsRef.current,
+        key,
+        rawValue: value,
+        products: productsRef.current,
+        options,
+      });
+
+      if (!linkedResult.ok) {
+        const colLabelErr = PLAN_COLUMNS.find((c) => c.key === key)?.label ?? key;
+        const msg = linkedResult.error ?? 'Alteração inválida para esta Ordem Mista.';
+        setErrorBanner(msg);
+        reportAppError({
+          error: new Error(msg),
+          categoryHint: 'mixed_order_error',
+          operation: `Editar campo "${colLabelErr}" em Ordem Mista`,
+          description: msg,
+          location: `Planilha — ${colLabelErr}`,
+          componentOrFunction: 'computeMixedOrderLinkedCellUpdate',
+          affectedRecordIds: [rowId],
+          fields: [key],
+        });
+        return;
+      }
+
+      const collectPrevPatch = (row: PlanRow, patch: PlanRowUpdatePatch): PlanRowUpdatePatch => {
+        const prev: PlanRowUpdatePatch = {};
+        for (const k of Object.keys(patch) as (keyof PlanRowUpdatePatch)[]) {
+          const prevVal = row[k] ?? '';
+          const nextVal = patch[k] ?? '';
+          if (prevVal !== nextVal) {
+            (prev as Record<string, string>)[k] = prevVal;
           }
         }
-        if (Object.keys(prevPatch).length === 0) return;
-        pushUndoEntry('edição de célula', [{ id: rowId, prevPatch }]);
+        return prev;
+      };
+
+      const patch = linkedResult.primaryPatch;
+      const prevPatch = collectPrevPatch(targetRow, patch);
+      const siblingRow = linkedResult.siblingId
+        ? rowsRef.current.find((r) => r.id === linkedResult.siblingId)
+        : undefined;
+      const siblingPatch = linkedResult.siblingPatch;
+      const siblingPrevPatch =
+        siblingRow && siblingPatch ? collectPrevPatch(siblingRow, siblingPatch) : {};
+
+      const hasPrimaryChanges = Object.keys(prevPatch).length > 0;
+      const hasSiblingChanges = Boolean(siblingRow && Object.keys(siblingPrevPatch).length > 0);
+      if (!hasPrimaryChanges && !hasSiblingChanges) return;
+
+      const undoUpdates: { id: string; prevPatch: PlanRowUpdatePatch }[] = [];
+      if (hasPrimaryChanges) undoUpdates.push({ id: rowId, prevPatch });
+      if (hasSiblingChanges && siblingRow) {
+        undoUpdates.push({ id: siblingRow.id, prevPatch: siblingPrevPatch });
       }
+
       const userEmail = user.email ?? '';
       const colLabel = PLAN_COLUMNS.find((c) => c.key === key)?.label ?? key;
-      const rowLabel = targetRow?.ordemPi || targetRow?.ordemPa || targetRow?.produto || rowId;
+      const rowLabel = targetRow.ordemPi || targetRow.ordemPa || targetRow.produto || rowId;
 
-      setRows((prev) => {
-        const next = prev.map((r) => (r.id === rowId ? { ...r, ...patch } : r));
-        rowsRef.current = next;
-        return next;
-      });
-      setSavingCount((c) => c + 1);
-      setSaveErrorDetail('');
-      try {
-        await updateWorkspaceRowWithConflictCheck({
-          userEmail,
+      const cloudUpdates: Array<{
+        rowId: string;
+        patch: PlanRowUpdatePatch;
+        baseFields: Partial<PlanRowFields>;
+        expectedUpdatedAtMs?: number;
+      }> = [];
+
+      if (hasPrimaryChanges) {
+        cloudUpdates.push({
           rowId,
           patch,
-          baseFields,
-          expectedUpdatedAtMs,
+          baseFields: extractFields(targetRow),
+          expectedUpdatedAtMs: targetRow.updatedAtMs,
         });
-        setLastSyncedAtMs(Date.now());
-        logAudit({
-          action: 'cell_edit',
-          targetType: 'plan_row',
-          targetId: rowId,
-          targetLabel: `${rowLabel} · ${colLabel}`,
-          summary: `Campo "${colLabel}" alterado.`,
-          previousValue: String(prevPatch[key] ?? ''),
-          newValue: String(patch[key] ?? ''),
+      }
+      if (hasSiblingChanges && siblingRow && siblingPatch) {
+        cloudUpdates.push({
+          rowId: siblingRow.id,
+          patch: siblingPatch,
+          baseFields: extractFields(siblingRow),
+          expectedUpdatedAtMs: siblingRow.updatedAtMs,
         });
-      } catch (err) {
-        if (err instanceof RowConflictError) {
-          const { conflict } = err;
-          if (conflict.serverRow) {
-            const serverRow = conflict.serverRow;
+      }
+
+      const applyOptimisticCell = () => {
+        setRows((prev) => {
+          const next = prev.map((r) => {
+            if (r.id === rowId && hasPrimaryChanges) return { ...r, ...patch };
+            if (siblingRow && r.id === siblingRow.id && hasSiblingChanges && siblingPatch) {
+              return { ...r, ...siblingPatch };
+            }
+            return r;
+          });
+          rowsRef.current = next;
+          return next;
+        });
+      };
+
+      const revertCell = () => {
+        setRows((prev) => {
+          const next = prev.map((r) => {
+            if (r.id === rowId && hasPrimaryChanges) return { ...r, ...prevPatch };
+            if (siblingRow && r.id === siblingRow.id && hasSiblingChanges) {
+              return { ...r, ...siblingPrevPatch };
+            }
+            return r;
+          });
+          rowsRef.current = next;
+          return next;
+        });
+      };
+
+      const pendingEntries: Array<{ id: string; patch: PlanRowUpdatePatch }> = [];
+      if (hasPrimaryChanges) pendingEntries.push({ id: rowId, patch });
+      if (hasSiblingChanges && siblingRow && siblingPatch) {
+        pendingEntries.push({ id: siblingRow.id, patch: siblingPatch });
+      }
+
+      const executeCellSave = async () => {
+        trackPendingPatches(pendingEntries);
+        applyOptimisticCell();
+        setSavingCount((c) => c + 1);
+        setSaveErrorDetail('');
+        setFailedSaveAction(null);
+        try {
+          await updateLinkedWorkspaceRowsWithConflictCheck({
+            userEmail,
+            updates: cloudUpdates,
+          });
+          releasePendingPatches(pendingEntries);
+          pushUndoEntry(
+            hasSiblingChanges ? 'edição sincronizada de Ordem Mista' : 'edição de célula',
+            undoUpdates,
+          );
+          setLastSyncedAtMs(Date.now());
+          setErrorBanner('');
+          logAudit({
+            action: 'cell_edit',
+            targetType: 'plan_row',
+            targetId: rowId,
+            targetLabel: `${rowLabel} · ${colLabel}`,
+            summary: hasSiblingChanges
+              ? `Campo "${colLabel}" alterado e sincronizado com a linha vinculada da Ordem Mista.`
+              : `Campo "${colLabel}" alterado.`,
+            previousValue: String(prevPatch[key] ?? ''),
+            newValue: String(patch[key] ?? ''),
+          });
+        } catch (err) {
+          if (err instanceof RowConflictError) {
+            releasePendingPatches(pendingEntries);
+            const { conflict } = err;
             setRows((prev) => {
-              const next = prev.map((r) => (r.id === rowId ? serverRow : r));
+              const next = prev
+                .map((r) => {
+                  if (conflict.serverRow && r.id === conflict.rowId) return conflict.serverRow;
+                  if (r.id === rowId && hasPrimaryChanges) return { ...r, ...prevPatch };
+                  if (siblingRow && r.id === siblingRow.id && hasSiblingChanges) {
+                    return { ...r, ...siblingPrevPatch };
+                  }
+                  return r;
+                })
+                .filter((r) => conflict.serverRow !== null || r.id !== conflict.rowId);
               rowsRef.current = next;
               return next;
             });
-          } else {
-            setRows((prev) => {
-              const next = prev.filter((r) => r.id !== rowId);
-              rowsRef.current = next;
-              return next;
+            setPendingConflict({
+              conflict,
+              retryOverwrite: async () => {
+                trackPendingPatches(pendingEntries);
+                applyOptimisticCell();
+                setSavingCount((c) => c + 1);
+                setSaveErrorDetail('');
+                setFailedSaveAction(null);
+                try {
+                  await updateLinkedWorkspaceRowsWithConflictCheck({
+                    userEmail,
+                    updates: cloudUpdates,
+                    forceOverwrite: true,
+                  });
+                  releasePendingPatches(pendingEntries);
+                  pushUndoEntry(
+                    hasSiblingChanges ? 'edição sincronizada de Ordem Mista' : 'edição de célula',
+                    undoUpdates,
+                  );
+                  setLastSyncedAtMs(Date.now());
+                  setErrorBanner('');
+                  logAudit({
+                    action: 'cell_edit',
+                    targetType: 'plan_row',
+                    targetId: rowId,
+                    targetLabel: `${rowLabel} · ${colLabel}`,
+                    summary: `Campo "${colLabel}" alterado (sobrescrita confirmada após conflito simultâneo).`,
+                    previousValue: String(conflict.serverRow?.[key] ?? prevPatch[key] ?? ''),
+                    newValue: String(patch[key] ?? ''),
+                  });
+                  notify('Sua alteração foi aplicada à base compartilhada.');
+                } catch (overwriteErr) {
+                  const msg = formatFriendlyError(overwriteErr, 'Erro ao aplicar alteração na base.');
+                  setSaveErrorDetail(msg);
+                  setErrorBanner(msg);
+                  const retryOverwriteAction = async () => {
+                    trackPendingPatches(pendingEntries);
+                    applyOptimisticCell();
+                    setSavingCount((c) => c + 1);
+                    setSaveErrorDetail('');
+                    setFailedSaveAction(null);
+                    try {
+                      await updateLinkedWorkspaceRowsWithConflictCheck({
+                        userEmail,
+                        updates: cloudUpdates,
+                        forceOverwrite: true,
+                      });
+                      releasePendingPatches(pendingEntries);
+                      pushUndoEntry(
+                        hasSiblingChanges ? 'edição sincronizada de Ordem Mista' : 'edição de célula',
+                        undoUpdates,
+                      );
+                      setLastSyncedAtMs(Date.now());
+                      setErrorBanner('');
+                    } catch (retryErr) {
+                      const retryMsg = formatFriendlyError(retryErr, 'Erro ao aplicar alteração na base.');
+                      setSaveErrorDetail(retryMsg);
+                      setErrorBanner(retryMsg);
+                      reportAppError({
+                        error: retryErr,
+                        categoryHint: hasSiblingChanges ? 'mixed_order_error' : 'save_error',
+                        operation: `Reenviar alteração do campo "${colLabel}"`,
+                        description: retryMsg,
+                        location: `Planilha — ${colLabel} (${rowLabel})`,
+                        componentOrFunction: 'applyCellPatch.retryOverwrite',
+                        affectedRecordIds: cloudUpdates.map((u) => u.rowId),
+                        fields: Object.keys(patch),
+                        firestorePath: 'workspacePlanRows',
+                        unsavedChanges: true,
+                        retry: retryOverwriteAction,
+                      });
+                    } finally {
+                      setSavingCount((c) => Math.max(0, c - 1));
+                    }
+                  };
+                  setFailedSaveAction({
+                    message: msg,
+                    contextLabel: `${colLabel} (${rowLabel})`,
+                    retry: retryOverwriteAction,
+                    discard: () => {
+                      releasePendingPatches(pendingEntries);
+                      revertCell();
+                      setFailedSaveAction(null);
+                      setSaveErrorDetail('');
+                      setErrorBanner('');
+                    },
+                  });
+                  reportAppError({
+                    error: overwriteErr,
+                    categoryHint: hasSiblingChanges ? 'mixed_order_error' : 'save_error',
+                    operation: `Salvar campo "${colLabel}" após conflito`,
+                    description: msg,
+                    location: `Planilha — ${colLabel} (${rowLabel})`,
+                    componentOrFunction: 'applyCellPatch.overwrite',
+                    affectedRecordIds: cloudUpdates.map((u) => u.rowId),
+                    fields: Object.keys(patch),
+                    firestorePath: 'workspacePlanRows',
+                    unsavedChanges: true,
+                    retry: retryOverwriteAction,
+                  });
+                } finally {
+                  setSavingCount((c) => Math.max(0, c - 1));
+                }
+              },
             });
+            return;
           }
-          setPendingConflict({
-            conflict,
-            retryOverwrite: async () => {
-              setSavingCount((c) => c + 1);
+          // Non-destructive failure: preserve attempted value visually while marking status as error (never synced)
+          const msg = formatFriendlyError(err, 'Erro ao atualizar célula na nuvem.');
+          setSaveErrorDetail(msg);
+          setErrorBanner(msg);
+          setFailedSaveAction({
+            message: msg,
+            contextLabel: `${colLabel} (${rowLabel})`,
+            retry: executeCellSave,
+            discard: () => {
+              releasePendingPatches(pendingEntries);
+              revertCell();
+              setFailedSaveAction(null);
               setSaveErrorDetail('');
-              try {
-                await updateWorkspaceRowWithConflictCheck({
-                  userEmail,
-                  rowId,
-                  patch,
-                  baseFields,
-                  forceOverwrite: true,
-                });
-                setLastSyncedAtMs(Date.now());
-                logAudit({
-                  action: 'cell_edit',
-                  targetType: 'plan_row',
-                  targetId: rowId,
-                  targetLabel: `${rowLabel} · ${colLabel}`,
-                  summary: `Campo "${colLabel}" alterado (sobrescrita confirmada após conflito simultâneo).`,
-                  previousValue: String(conflict.serverRow?.[key] ?? prevPatch[key] ?? ''),
-                  newValue: String(patch[key] ?? ''),
-                });
-                notify('Sua alteração foi aplicada à base compartilhada.');
-              } catch (overwriteErr) {
-                const msg = formatFriendlyError(overwriteErr, 'Erro ao aplicar alteração na base.');
-                setSaveErrorDetail(msg);
-                setErrorBanner(msg);
-              } finally {
-                setSavingCount((c) => Math.max(0, c - 1));
-              }
+              setErrorBanner('');
             },
           });
-          return;
+          reportAppError({
+            error: err,
+            categoryHint: hasSiblingChanges ? 'mixed_order_error' : 'save_error',
+            operation: `Salvar alteração no campo "${colLabel}"`,
+            description: msg,
+            location: `Planilha — ${colLabel} (${rowLabel})`,
+            componentOrFunction: 'applyCellPatch',
+            affectedRecordIds: cloudUpdates.map((u) => u.rowId),
+            fields: Object.keys(patch),
+            firestorePath: 'workspacePlanRows',
+            unsavedChanges: true,
+            retry: executeCellSave,
+          });
+        } finally {
+          setSavingCount((c) => Math.max(0, c - 1));
         }
-        if (Object.keys(prevPatch).length > 0) {
-          setRows((prev) => prev.map((r) => (r.id === rowId ? { ...r, ...prevPatch } : r)));
-        }
-        const msg = formatFriendlyError(err, 'Erro ao atualizar célula na nuvem.');
-        setSaveErrorDetail(msg);
-        setErrorBanner(msg);
-      } finally {
-        setSavingCount((c) => Math.max(0, c - 1));
-      }
+      };
+
+      await executeCellSave();
     },
-    [logAudit, notify, pushUndoEntry, requirePermission, user],
+    [logAudit, notify, pushUndoEntry, releasePendingPatches, requirePermission, trackPendingPatches, user],
   );
 
   const handleApplyBatchPatches = useCallback(
     async (patches: BatchRowPatch[], label: string) => {
       if (!requirePermission(permissionsRef.current.canBulkEdit) || !user) return;
       if (patches.length === 0) return;
-      const patchMap = new Map<string, Partial<PlanRowFields>>();
-      const prevMap = new Map<string, Partial<PlanRowFields>>();
-      const undoUpdates: { id: string; prevPatch: Partial<PlanRowFields> }[] = [];
-      const cloudUpdates: { id: string; patch: Partial<PlanRowFields> }[] = [];
+      const expandedPatches = expandBatchPatchesWithMixedOrderSync(patches, rowsRef.current);
+      const patchMap = new Map<string, PlanRowUpdatePatch>();
+      const prevMap = new Map<string, PlanRowUpdatePatch>();
+      const undoUpdates: { id: string; prevPatch: PlanRowUpdatePatch }[] = [];
+      const cloudUpdates: { id: string; patch: PlanRowUpdatePatch }[] = [];
       const conflictCandidates: Array<{
         id: string;
-        patch: Partial<PlanRowFields>;
+        patch: PlanRowUpdatePatch;
         baseFields: Partial<PlanRowFields>;
         expectedUpdatedAtMs?: number;
       }> = [];
       const rowMap = new Map(rowsRef.current.map((r) => [r.id, r]));
 
-      for (const item of patches) {
+      for (const item of expandedPatches) {
         const existing = rowMap.get(item.rowId);
         if (!existing) continue;
-        const prevPatch: Partial<PlanRowFields> = {};
-        const cleanPatch: Partial<PlanRowFields> = {};
-        for (const [k, v] of Object.entries(item.patch) as [PlanFieldKey, string | undefined][]) {
+        const prevPatch: PlanRowUpdatePatch = {};
+        const cleanPatch: PlanRowUpdatePatch = {};
+        for (const [k, v] of Object.entries(item.patch) as [keyof PlanRowUpdatePatch, string | undefined][]) {
           if (v === undefined) continue;
           if ((existing[k] ?? '') !== v) {
-            prevPatch[k] = existing[k] ?? '';
-            cleanPatch[k] = v;
+            (prevPatch as Record<string, string>)[k] = existing[k] ?? '';
+            (cleanPatch as Record<string, string>)[k] = v;
           }
         }
         if (Object.keys(cleanPatch).length > 0) {
@@ -1003,15 +1661,42 @@ export default function App() {
       }
 
       if (cloudUpdates.length === 0) return;
-      pushUndoEntry(label, undoUpdates);
 
       const userEmail = user.email ?? '';
+      const applyOptimisticBatch = () => {
+        setRows((prev) => {
+          const next = prev.map((r) => {
+            const p = patchMap.get(r.id);
+            return p ? { ...r, ...p } : r;
+          });
+          rowsRef.current = next;
+          return next;
+        });
+      };
+
+      const revertBatch = () => {
+        setRows((prev) => {
+          const next = prev.map((r) => {
+            const p = prevMap.get(r.id);
+            return p ? { ...r, ...p } : r;
+          });
+          rowsRef.current = next;
+          return next;
+        });
+      };
+
       const commitBatch = async (isConflictOverride = false) => {
+        trackPendingPatches(cloudUpdates);
+        applyOptimisticBatch();
         setSavingCount((c) => c + 1);
         setSaveErrorDetail('');
+        setFailedSaveAction(null);
         try {
           await batchUpsertWorkspaceRows(user.uid, userEmail, [], cloudUpdates);
+          releasePendingPatches(cloudUpdates);
+          pushUndoEntry(label, undoUpdates);
           setLastSyncedAtMs(Date.now());
+          setErrorBanner('');
           logAudit({
             action: 'batch_edit',
             targetType: 'plan_row',
@@ -1025,74 +1710,114 @@ export default function App() {
             notify('Alteração em massa aplicada à base compartilhada.');
           }
         } catch (err) {
-          setRows((prev) =>
-            prev.map((r) => {
-              const p = prevMap.get(r.id);
-              return p ? { ...r, ...p } : r;
-            }),
-          );
           const msg = formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.');
           setSaveErrorDetail(msg);
           setErrorBanner(msg);
+          setFailedSaveAction({
+            message: msg,
+            contextLabel: `${label} (${cloudUpdates.length} linha(s))`,
+            retry: () => commitBatch(isConflictOverride),
+            discard: () => {
+              releasePendingPatches(cloudUpdates);
+              revertBatch();
+              setFailedSaveAction(null);
+              setSaveErrorDetail('');
+              setErrorBanner('');
+            },
+          });
+          reportAppError({
+            error: err,
+            categoryHint: 'save_error',
+            operation: `Salvar edição em massa (${label})`,
+            description: msg,
+            location: `Planilha — Edição em massa (${cloudUpdates.length} linha(s))`,
+            componentOrFunction: 'handleApplyBatchPatches.commitBatch',
+            affectedRecordIds: cloudUpdates.map((u) => u.id),
+            firestorePath: 'workspacePlanRows',
+            unsavedChanges: true,
+            retry: () => commitBatch(isConflictOverride),
+          });
         } finally {
           setSavingCount((c) => Math.max(0, c - 1));
         }
       };
 
-      setRows((prev) => {
-        const next = prev.map((r) => {
-          const p = patchMap.get(r.id);
-          return p ? { ...r, ...p } : r;
-        });
-        rowsRef.current = next;
-        return next;
-      });
-
-      setSavingCount((c) => c + 1);
-      setSaveErrorDetail('');
-      try {
-        const conflict = await detectBatchWorkspaceConflict({
-          userEmail,
-          updates: conflictCandidates,
-        });
-        if (conflict) {
-          setRows((prev) =>
-            prev.map((r) => {
-              if (conflict.serverRow && r.id === conflict.rowId) return conflict.serverRow;
-              const p = prevMap.get(r.id);
-              return p ? { ...r, ...p } : r;
-            }),
-          );
-          setPendingConflict({
-            conflict,
-            retryOverwrite: () => commitBatch(true),
+      const executeBatchWithConflictCheck = async () => {
+        trackPendingPatches(cloudUpdates);
+        applyOptimisticBatch();
+        setSavingCount((c) => c + 1);
+        setSaveErrorDetail('');
+        setFailedSaveAction(null);
+        try {
+          const conflict = await detectBatchWorkspaceConflict({
+            userEmail,
+            updates: conflictCandidates,
           });
-          return;
+          if (conflict) {
+            releasePendingPatches(cloudUpdates);
+            setRows((prev) => {
+              const next = prev.map((r) => {
+                if (conflict.serverRow && r.id === conflict.rowId) return conflict.serverRow;
+                const p = prevMap.get(r.id);
+                return p ? { ...r, ...p } : r;
+              });
+              rowsRef.current = next;
+              return next;
+            });
+            setPendingConflict({
+              conflict,
+              retryOverwrite: () => commitBatch(true),
+            });
+            return;
+          }
+          await batchUpsertWorkspaceRows(user.uid, userEmail, [], cloudUpdates);
+          releasePendingPatches(cloudUpdates);
+          pushUndoEntry(label, undoUpdates);
+          setLastSyncedAtMs(Date.now());
+          setErrorBanner('');
+          logAudit({
+            action: 'batch_edit',
+            targetType: 'plan_row',
+            targetId: cloudUpdates[0].id,
+            targetLabel: `${cloudUpdates.length} linha(s)`,
+            summary: `Operação em massa: ${label} (${cloudUpdates.length} linha(s)).`,
+          });
+        } catch (err) {
+          const msg = formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.');
+          setSaveErrorDetail(msg);
+          setErrorBanner(msg);
+          setFailedSaveAction({
+            message: msg,
+            contextLabel: `${label} (${cloudUpdates.length} linha(s))`,
+            retry: executeBatchWithConflictCheck,
+            discard: () => {
+              releasePendingPatches(cloudUpdates);
+              revertBatch();
+              setFailedSaveAction(null);
+              setSaveErrorDetail('');
+              setErrorBanner('');
+            },
+          });
+          reportAppError({
+            error: err,
+            categoryHint: 'save_error',
+            operation: `Salvar edição em massa (${label})`,
+            description: msg,
+            location: `Planilha — Edição em massa (${cloudUpdates.length} linha(s))`,
+            componentOrFunction: 'handleApplyBatchPatches',
+            affectedRecordIds: cloudUpdates.map((u) => u.id),
+            firestorePath: 'workspacePlanRows',
+            unsavedChanges: true,
+            retry: executeBatchWithConflictCheck,
+          });
+        } finally {
+          setSavingCount((c) => Math.max(0, c - 1));
         }
-        await batchUpsertWorkspaceRows(user.uid, userEmail, [], cloudUpdates);
-        setLastSyncedAtMs(Date.now());
-        logAudit({
-          action: 'batch_edit',
-          targetType: 'plan_row',
-          targetId: cloudUpdates[0].id,
-          targetLabel: `${cloudUpdates.length} linha(s)`,
-          summary: `Operação em massa: ${label} (${cloudUpdates.length} linha(s)).`,
-        });
-      } catch (err) {
-        setRows((prev) =>
-          prev.map((r) => {
-            const p = prevMap.get(r.id);
-            return p ? { ...r, ...p } : r;
-          }),
-        );
-        const msg = formatFriendlyError(err, 'Erro ao salvar edição em massa na nuvem.');
-        setSaveErrorDetail(msg);
-        setErrorBanner(msg);
-      } finally {
-        setSavingCount((c) => Math.max(0, c - 1));
-      }
+      };
+
+      await executeBatchWithConflictCheck();
     },
-    [logAudit, notify, pushUndoEntry, requirePermission, user],
+    [logAudit, notify, pushUndoEntry, releasePendingPatches, requirePermission, trackPendingPatches, user],
   );
 
   const handleUndo = useCallback(async () => {
@@ -1132,6 +1857,17 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao desfazer alteração na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: `Desfazer alteração (${entry.label})`,
+        description: msg,
+        location: 'Planilha — Desfazer (Ctrl+Z)',
+        componentOrFunction: 'handleUndo',
+        affectedRecordIds: cloudUpdates.map((u) => u.id),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1171,6 +1907,17 @@ export default function App() {
       } catch (err) {
         const msg = formatFriendlyError(err, 'Erro ao salvar produto na base.');
         setSaveErrorDetail(msg);
+        reportAppError({
+          error: err,
+          categoryHint: 'save_error',
+          operation: isNew ? `Cadastrar produto "${product.name}"` : `Atualizar produto "${product.name}"`,
+          description: msg,
+          location: 'Cadastro de Produtos',
+          componentOrFunction: 'handleSaveProduct',
+          affectedRecordIds: [product.id],
+          firestorePath: 'workspaceProducts',
+          unsavedChanges: true,
+        });
         throw err;
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
@@ -1208,6 +1955,17 @@ export default function App() {
       } catch (err) {
         const msg = formatFriendlyError(err, 'Erro ao excluir produto da base.');
         setSaveErrorDetail(msg);
+        reportAppError({
+          error: err,
+          categoryHint: 'save_error',
+          operation: `Excluir produto "${target?.name ?? productId}"`,
+          description: msg,
+          location: 'Cadastro de Produtos',
+          componentOrFunction: 'handleDeleteProduct',
+          affectedRecordIds: [productId],
+          firestorePath: 'workspaceProducts',
+          unsavedChanges: true,
+        });
         throw err;
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
@@ -1236,7 +1994,7 @@ export default function App() {
     const source = rows.find((r) => r.id === rowId);
     if (!source) return;
     const dup = duplicateRow(source, nextRowOrder);
-    setRows((prev) => [...prev, dup]);
+    setRows((prev) => mergeUpsertedRowsById(prev, [dup]));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -1255,6 +2013,18 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao duplicar linha na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Duplicar linha do plano',
+        description: msg,
+        location: 'Planilha — Duplicar linha',
+        componentOrFunction: 'handleDuplicateRow',
+        affectedRecordIds: [rowId, dup.id],
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: () => handleDuplicateRow(rowId),
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1266,7 +2036,7 @@ export default function App() {
     if (chosen.length === 0) return;
     const created = chosen.map((r, i) => duplicateRow(r, nextRowOrder + i));
     const createdIds = new Set(created.map((r) => r.id));
-    setRows((prev) => [...prev, ...created]);
+    setRows((prev) => mergeUpsertedRowsById(prev, created));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -1286,6 +2056,18 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao duplicar linhas na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: `Duplicar ${created.length} linha(s) selecionada(s)`,
+        description: msg,
+        location: 'Barra de ferramentas — Duplicar selecionadas',
+        componentOrFunction: 'handleDuplicateSelected',
+        affectedRecordIds: created.map((r) => r.id),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: handleDuplicateSelected,
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1295,8 +2077,27 @@ export default function App() {
     if (!requirePermission(permissionsRef.current.canDeleteRows) || !user) return;
     if (ids.length === 0) return;
     const idSet = new Set(ids);
-    const removedSnapshot = rowsRef.current.filter((r) => idSet.has(r.id));
-    setRows((prev) => prev.filter((r) => !idSet.has(r.id)));
+    const prevSnapshot = rowsRef.current;
+    const removedSnapshot = prevSnapshot.filter((r) => idSet.has(r.id));
+
+    // Any surviving row whose linked Mixed Order sibling is being deleted must be cleanly unlinked
+    // (preserves all 36 visible fields, realized volumes, and PA data while returning it to standard row)
+    const unlinkPatch = buildUnlinkMixedOrderPatch();
+    const unlinkIds = new Set<string>();
+    for (const removed of removedSnapshot) {
+      if (!isMixedOrderRow(removed)) continue;
+      const sibling = findMixedOrderSibling(removed, prevSnapshot);
+      if (sibling && !idSet.has(sibling.id)) {
+        unlinkIds.add(sibling.id);
+      }
+    }
+    const unlinkUpdates = Array.from(unlinkIds).map((id) => ({ id, patch: unlinkPatch }));
+
+    setRows((prev) =>
+      prev
+        .filter((r) => !idSet.has(r.id))
+        .map((r) => (unlinkIds.has(r.id) ? { ...r, ...unlinkPatch } : r)),
+    );
     setSelectedRowIds((prev) => {
       const next = new Set(prev);
       for (const id of ids) next.delete(id);
@@ -1306,7 +2107,11 @@ export default function App() {
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
-      await batchDeleteWorkspaceRows(ids);
+      if (unlinkUpdates.length > 0) {
+        await deleteAndUnlinkWorkspaceRows(user.email ?? '', ids, unlinkUpdates);
+      } else {
+        await batchDeleteWorkspaceRows(ids);
+      }
       setLastSyncedAtMs(Date.now());
       logAudit({
         action: 'row_delete',
@@ -1315,14 +2120,33 @@ export default function App() {
         targetLabel: ids.length === 1
           ? removedSnapshot[0]?.ordemPi || removedSnapshot[0]?.produto || ids[0]
           : `${ids.length} linha(s)`,
-        summary: `${ids.length} linha(s) excluída(s) permanentemente.`,
+        summary:
+          unlinkUpdates.length > 0
+            ? `${ids.length} linha(s) excluída(s) e ${unlinkUpdates.length} linha(s) remanescente(s) desvinculada(s) da Ordem Mista.`
+            : `${ids.length} linha(s) excluída(s) permanentemente.`,
       });
-      notify(`${ids.length} linha(s) excluída(s).`);
+      notify(
+        unlinkUpdates.length > 0
+          ? `${ids.length} linha(s) excluída(s). A linha remanescente foi preservada como registro independente.`
+          : `${ids.length} linha(s) excluída(s).`,
+      );
     } catch (err) {
-      setRows((prev) => [...prev, ...removedSnapshot].sort((a, b) => a.rowOrder - b.rowOrder));
+      setRows(prevSnapshot);
       const msg = formatFriendlyError(err, 'Erro ao excluir linhas na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: unlinkUpdates.length > 0 ? 'mixed_order_error' : 'save_error',
+        operation: `Excluir ${ids.length} linha(s) do plano`,
+        description: msg,
+        location: 'Planilha — Excluir linhas',
+        componentOrFunction: 'handleExecuteDelete',
+        affectedRecordIds: ids,
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: () => handleExecuteDelete(ids),
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1332,6 +2156,10 @@ export default function App() {
     if (!requirePermission(permissionsRef.current.canDeleteRows) || !user) return;
     const row = rows.find((r) => r.id === rowId);
     if (!row) return;
+    if (isMixedOrderRow(row)) {
+      setConfirmDeleteIds([rowId]);
+      return;
+    }
     const hasContent = PLAN_COLUMNS.some((c) => (row[c.key] ?? '').trim() !== '');
     if (!hasContent) {
       setRows((prev) => prev.filter((r) => r.id !== rowId));
@@ -1348,10 +2176,22 @@ export default function App() {
           summary: 'Linha em branco excluída.',
         });
       } catch (err) {
-        setRows((prev) => [...prev, row].sort((a, b) => a.rowOrder - b.rowOrder));
+        setRows((prev) => mergeUpsertedRowsById(prev, [row]).sort((a, b) => a.rowOrder - b.rowOrder));
         const msg = formatFriendlyError(err, 'Erro ao excluir linha na nuvem.');
         setSaveErrorDetail(msg);
         setErrorBanner(msg);
+        reportAppError({
+          error: err,
+          categoryHint: 'save_error',
+          operation: 'Excluir linha em branco',
+          description: msg,
+          location: 'Planilha — Excluir linha',
+          componentOrFunction: 'handleDeleteRow',
+          affectedRecordIds: [rowId],
+          firestorePath: 'workspacePlanRows',
+          unsavedChanges: true,
+          retry: () => handleDeleteRow(rowId),
+        });
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
       }
@@ -1375,15 +2215,8 @@ export default function App() {
     incomingList: Partial<PlanRowFields>[],
   ) => {
     if (!requirePermission(permissionsRef.current.canPasteOrModify) || !user) return;
-    const updates: { id: string; patch: Partial<PlanRowFields> }[] = [];
-    const conflictCandidates: Array<{
-      id: string;
-      patch: Partial<PlanRowFields>;
-      baseFields: Partial<PlanRowFields>;
-      expectedUpdatedAtMs?: number;
-    }> = [];
+    const rawUpdates: Array<{ rowId: string; patch: PlanRowUpdatePatch }> = [];
     const creates: PlanRow[] = [];
-    const updateMap = new Map<string, Partial<PlanRowFields>>();
     let orderCursor = nextRowOrder;
 
     incomingList.forEach((incoming, idx) => {
@@ -1403,14 +2236,7 @@ export default function App() {
           }
         }
         if (Object.keys(patch).length > 0) {
-          updates.push({ id: target.id, patch });
-          updateMap.set(target.id, patch);
-          conflictCandidates.push({
-            id: target.id,
-            patch,
-            baseFields: before,
-            expectedUpdatedAtMs: target.updatedAtMs,
-          });
+          rawUpdates.push({ rowId: target.id, patch });
         }
       } else {
         const fields = createEmptyFields();
@@ -1424,17 +2250,62 @@ export default function App() {
       }
     });
 
+    const expandedUpdates = expandBatchPatchesWithMixedOrderSync(rawUpdates, rowsRef.current);
+    const rowMap = new Map(rowsRef.current.map((r) => [r.id, r]));
+    const updates: { id: string; patch: PlanRowUpdatePatch }[] = [];
+    const conflictCandidates: Array<{
+      id: string;
+      patch: PlanRowUpdatePatch;
+      baseFields: Partial<PlanRowFields>;
+      expectedUpdatedAtMs?: number;
+    }> = [];
+    const updateMap = new Map<string, PlanRowUpdatePatch>();
+
+    for (const item of expandedUpdates) {
+      const target = rowMap.get(item.rowId);
+      if (!target) continue;
+      const cleanPatch: PlanRowUpdatePatch = {};
+      for (const [k, v] of Object.entries(item.patch) as [keyof PlanRowUpdatePatch, string | undefined][]) {
+        if (v !== undefined && (target[k] ?? '') !== v) {
+          (cleanPatch as Record<string, string>)[k] = v;
+        }
+      }
+      if (Object.keys(cleanPatch).length > 0) {
+        updates.push({ id: target.id, patch: cleanPatch });
+        updateMap.set(target.id, cleanPatch);
+        conflictCandidates.push({
+          id: target.id,
+          patch: cleanPatch,
+          baseFields: extractFields(target),
+          expectedUpdatedAtMs: target.updatedAtMs,
+        });
+      }
+    }
+
     if (updates.length === 0 && creates.length === 0) return;
 
     const prevSnapshot = rowsRef.current;
     const userEmail = user.email ?? '';
 
+    const applyOptimisticPaste = () => {
+      setRows((prev) => {
+        const combined = mergeUpsertedRowsById(prev, creates, updateMap);
+        rowsRef.current = combined;
+        return combined;
+      });
+    };
+
     const commitPaste = async (isConflictOverride = false) => {
+      trackPendingPatches(updates);
+      applyOptimisticPaste();
       setSavingCount((c) => c + 1);
       setSaveErrorDetail('');
+      setFailedSaveAction(null);
       try {
         await batchUpsertWorkspaceRows(user.uid, userEmail, creates, updates);
+        releasePendingPatches(updates);
         setLastSyncedAtMs(Date.now());
+        setErrorBanner('');
         logAudit({
           action: 'batch_edit',
           targetType: 'plan_row',
@@ -1446,58 +2317,109 @@ export default function App() {
         });
         notify(`Colado: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`);
       } catch (err) {
-        setRows(prevSnapshot);
         const msg = formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.');
         setSaveErrorDetail(msg);
         setErrorBanner(msg);
+        setFailedSaveAction({
+          message: msg,
+          contextLabel: `Colagem (${updates.length} atualizada(s), ${creates.length} criada(s))`,
+          retry: () => commitPaste(isConflictOverride),
+          discard: () => {
+            releasePendingPatches(updates);
+            setRows(prevSnapshot);
+            rowsRef.current = prevSnapshot;
+            setFailedSaveAction(null);
+            setSaveErrorDetail('');
+            setErrorBanner('');
+          },
+        });
+        reportAppError({
+          error: err,
+          categoryHint: 'save_error',
+          operation: 'Salvar colagem em matriz na planilha',
+          description: msg,
+          location: 'Planilha — Colar células (Ctrl+V)',
+          componentOrFunction: 'handlePasteMatrixAtCell.commitPaste',
+          affectedRecordIds: [...updates.map((u) => u.id), ...creates.map((c) => c.id)],
+          firestorePath: 'workspacePlanRows',
+          unsavedChanges: true,
+          retry: () => commitPaste(isConflictOverride),
+        });
       } finally {
         setSavingCount((c) => Math.max(0, c - 1));
       }
     };
 
-    setRows((prev) => {
-      const next = prev.map((r) => {
-        const patch = updateMap.get(r.id);
-        return patch ? { ...r, ...patch } : r;
-      });
-      return [...next, ...creates];
-    });
-
-    setSavingCount((c) => c + 1);
-    setSaveErrorDetail('');
-    try {
-      if (conflictCandidates.length > 0) {
-        const conflict = await detectBatchWorkspaceConflict({
-          userEmail,
-          updates: conflictCandidates,
-        });
-        if (conflict) {
-          setRows(prevSnapshot);
-          setPendingConflict({
-            conflict,
-            retryOverwrite: () => commitPaste(true),
+    const executePasteWithConflictCheck = async () => {
+      trackPendingPatches(updates);
+      applyOptimisticPaste();
+      setSavingCount((c) => c + 1);
+      setSaveErrorDetail('');
+      setFailedSaveAction(null);
+      try {
+        if (conflictCandidates.length > 0) {
+          const conflict = await detectBatchWorkspaceConflict({
+            userEmail,
+            updates: conflictCandidates,
           });
-          return;
+          if (conflict) {
+            releasePendingPatches(updates);
+            setRows(prevSnapshot);
+            rowsRef.current = prevSnapshot;
+            setPendingConflict({
+              conflict,
+              retryOverwrite: () => commitPaste(true),
+            });
+            return;
+          }
         }
+        await batchUpsertWorkspaceRows(user.uid, userEmail, creates, updates);
+        releasePendingPatches(updates);
+        setLastSyncedAtMs(Date.now());
+        setErrorBanner('');
+        logAudit({
+          action: 'batch_edit',
+          targetType: 'plan_row',
+          targetId: updates[0]?.id ?? creates[0]?.id ?? 'grid',
+          targetLabel: `${updates.length} atualizada(s), ${creates.length} criada(s)`,
+          summary: `Colagem em matriz: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`,
+        });
+        notify(`Colado: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`);
+      } catch (err) {
+        const msg = formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.');
+        setSaveErrorDetail(msg);
+        setErrorBanner(msg);
+        setFailedSaveAction({
+          message: msg,
+          contextLabel: `Colagem (${updates.length} atualizada(s), ${creates.length} criada(s))`,
+          retry: executePasteWithConflictCheck,
+          discard: () => {
+            releasePendingPatches(updates);
+            setRows(prevSnapshot);
+            rowsRef.current = prevSnapshot;
+            setFailedSaveAction(null);
+            setSaveErrorDetail('');
+            setErrorBanner('');
+          },
+        });
+        reportAppError({
+          error: err,
+          categoryHint: 'save_error',
+          operation: 'Salvar colagem em matriz na planilha',
+          description: msg,
+          location: 'Planilha — Colar células (Ctrl+V)',
+          componentOrFunction: 'handlePasteMatrixAtCell',
+          affectedRecordIds: [...updates.map((u) => u.id), ...creates.map((c) => c.id)],
+          firestorePath: 'workspacePlanRows',
+          unsavedChanges: true,
+          retry: executePasteWithConflictCheck,
+        });
+      } finally {
+        setSavingCount((c) => Math.max(0, c - 1));
       }
-      await batchUpsertWorkspaceRows(user.uid, userEmail, creates, updates);
-      setLastSyncedAtMs(Date.now());
-      logAudit({
-        action: 'batch_edit',
-        targetType: 'plan_row',
-        targetId: updates[0]?.id ?? creates[0]?.id ?? 'grid',
-        targetLabel: `${updates.length} atualizada(s), ${creates.length} criada(s)`,
-        summary: `Colagem em matriz: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`,
-      });
-      notify(`Colado: ${updates.length} linha(s) atualizada(s), ${creates.length} criada(s).`);
-    } catch (err) {
-      setRows(prevSnapshot);
-      const msg = formatFriendlyError(err, 'Erro ao salvar dados colados na nuvem.');
-      setSaveErrorDetail(msg);
-      setErrorBanner(msg);
-    } finally {
-      setSavingCount((c) => Math.max(0, c - 1));
-    }
+    };
+
+    await executePasteWithConflictCheck();
   };
 
   // Apply Excel / Bulk Paste import preview (smart upsert without duplicates)
@@ -1527,18 +2449,28 @@ export default function App() {
       await batchUpsertWorkspaceRows(user.uid, user.email ?? '', creates, updates);
       setLastSyncedAtMs(Date.now());
     } catch (err) {
-      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao salvar importação na base.'));
+      const msg = formatFriendlyError(err, 'Erro ao salvar importação na base.');
+      setSaveErrorDetail(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'excel_import_error',
+        operation: `Aplicar importação Excel (${creates.length} nova(s), ${updates.length} atualizada(s))`,
+        description: msg,
+        location: 'Importação Excel (ImportPasteModal)',
+        componentOrFunction: 'handleApplyImport',
+        affectedRecordIds: [...updates.map((u) => u.id), ...creates.map((c) => c.id)],
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+      });
       throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
 
     setRows((prev) => {
-      const next = prev.map((r) => {
-        const merged = updateMap.get(r.id);
-        return merged ? { ...r, ...merged } : r;
-      });
-      return [...next, ...creates];
+      const combined = mergeUpsertedRowsById(prev, creates, updateMap);
+      rowsRef.current = combined;
+      return combined;
     });
 
     logAudit({
@@ -1576,15 +2508,31 @@ export default function App() {
       await applySapUpdatesAndAuditWorkspace(user.uid, user.email ?? '', params.ops, record);
       setLastSyncedAtMs(Date.now());
     } catch (err) {
-      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao gravar atualização SAP PI na base.'));
+      const msg = formatFriendlyError(err, 'Erro ao gravar atualização SAP PI na base.');
+      setSaveErrorDetail(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sap_import_error',
+        operation: `Confirmar atualização SAP PI (${params.fileName})`,
+        description: msg,
+        location: 'Atualizar Realizado PI — SAP',
+        componentOrFunction: 'handleConfirmSapImport',
+        affectedRecordIds: params.ops.map((op) => op.rowId),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        extraInfo: { arquivo: params.fileName, operacoes: params.ops.length },
+      });
       throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
 
-    const updatedRows = applySapVolumeUpdatesToRows(rowsRef.current, params.ops, now.getTime());
     const nextHistory = [record, ...sapImportHistory].slice(0, 100);
-    setRows(updatedRows);
+    setRows((prev) => {
+      const updatedRows = applySapVolumeUpdatesToRows(dedupeRowsById(prev), params.ops, now.getTime());
+      rowsRef.current = updatedRows;
+      return updatedRows;
+    });
     setSapImportHistory(nextHistory);
 
     const statusPiUpdatedCount = params.ops.filter((op) => op.shouldUpdateStatusPi).length;
@@ -1629,15 +2577,31 @@ export default function App() {
       await applySapPaUpdatesAndAuditWorkspace(user.uid, user.email ?? '', params.ops, record);
       setLastSyncedAtMs(Date.now());
     } catch (err) {
-      setSaveErrorDetail(formatFriendlyError(err, 'Erro ao gravar atualização SAP PA na base.'));
+      const msg = formatFriendlyError(err, 'Erro ao gravar atualização SAP PA na base.');
+      setSaveErrorDetail(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sap_import_error',
+        operation: `Confirmar atualização SAP PA (${params.fileName})`,
+        description: msg,
+        location: 'Atualizar Realizado PA — SAP',
+        componentOrFunction: 'handleConfirmSapPaImport',
+        affectedRecordIds: params.ops.map((op) => op.rowId),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        extraInfo: { arquivo: params.fileName, operacoes: params.ops.length },
+      });
       throw err;
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
 
-    const updatedRows = applySapPaVolumeUpdatesToRows(rowsRef.current, params.ops, now.getTime());
     const nextHistory = [record, ...sapPaImportHistory].slice(0, 100);
-    setRows(updatedRows);
+    setRows((prev) => {
+      const updatedRows = applySapPaVolumeUpdatesToRows(dedupeRowsById(prev), params.ops, now.getTime());
+      rowsRef.current = updatedRows;
+      return updatedRows;
+    });
     setSapPaImportHistory(nextHistory);
 
     const statusPaUpdatedCount = params.ops.filter((op) => op.shouldUpdateStatusPa).length;
@@ -1664,7 +2628,7 @@ export default function App() {
       rowOrder: nextRowOrder + i,
     }));
     const demoIds = new Set(demo.map((r) => r.id));
-    setRows((prev) => [...prev, ...demo]);
+    setRows((prev) => mergeUpsertedRowsById(prev, demo));
     setSavingCount((c) => c + 1);
     setSaveErrorDetail('');
     try {
@@ -1683,6 +2647,18 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Erro ao gravar exemplos na nuvem.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Carregar linhas de exemplo no plano',
+        description: msg,
+        location: 'Planilha — Carregar exemplos',
+        componentOrFunction: 'handleLoadDemoRows',
+        affectedRecordIds: demo.map((r) => r.id),
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: handleLoadDemoRows,
+      });
     } finally {
       setSavingCount((c) => Math.max(0, c - 1));
     }
@@ -1746,6 +2722,17 @@ export default function App() {
       const msg = formatFriendlyError(err, 'Falha ao migrar linhas para a base compartilhada.');
       setSaveErrorDetail(msg);
       setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Migrar linhas para a base compartilhada',
+        description: msg,
+        location: 'Migração para base compartilhada',
+        componentOrFunction: 'handleMigrateLegacyToWorkspace',
+        firestorePath: 'workspacePlanRows',
+        unsavedChanges: true,
+        retry: handleMigrateLegacyToWorkspace,
+      });
     } finally {
       setMigratingWorkspace(false);
       setSavingCount((c) => Math.max(0, c - 1));
@@ -1766,7 +2753,16 @@ export default function App() {
         rawMsg.includes('popup-closed-by-user') ||
         rawMsg.includes('cancelled-popup-request');
       if (!isCancelled) {
-        setErrorBanner(formatFriendlyError(err, 'Não foi possível concluir o login.'));
+        const msg = formatFriendlyError(err, 'Não foi possível concluir o login.');
+        setErrorBanner(msg);
+        reportAppError({
+          error: err,
+          operation: 'Autenticar com conta Google',
+          description: msg,
+          location: 'Tela de login — Google',
+          componentOrFunction: 'handleSignIn',
+          retry: handleSignIn,
+        });
       }
     } finally {
       setSigningIn(false);
@@ -1780,7 +2776,15 @@ export default function App() {
     try {
       await signInWithCorporateEmail(email, password);
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Não foi possível entrar com e-mail corporativo.'));
+      const msg = formatFriendlyError(err, 'Não foi possível entrar com e-mail corporativo.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Entrar com e-mail corporativo',
+        description: msg,
+        location: 'Tela de login — E-mail corporativo',
+        componentOrFunction: 'handleCorporateSignIn',
+      });
     } finally {
       setSigningIn(false);
     }
@@ -1796,7 +2800,15 @@ export default function App() {
         `Link de confirmação enviado para ${email}. Abra seu e-mail e clique no link para liberar o acesso.`,
       );
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Não foi possível criar acesso com este e-mail.'));
+      const msg = formatFriendlyError(err, 'Não foi possível criar acesso com este e-mail.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Cadastrar primeiro acesso corporativo',
+        description: msg,
+        location: 'Tela de login — Primeiro acesso',
+        componentOrFunction: 'handleCorporateSignUp',
+      });
     } finally {
       setSigningIn(false);
     }
@@ -1807,7 +2819,15 @@ export default function App() {
     try {
       await sendCorporatePasswordReset(email);
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Não foi possível enviar o link de redefinição de senha.'));
+      const msg = formatFriendlyError(err, 'Não foi possível enviar o link de redefinição de senha.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Enviar redefinição de senha corporativa',
+        description: msg,
+        location: 'Tela de login — Redefinição de senha',
+        componentOrFunction: 'handleCorporatePasswordReset',
+      });
       throw err;
     }
   };
@@ -1827,7 +2847,16 @@ export default function App() {
         );
       }
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Erro ao verificar confirmação do e-mail.'));
+      const msg = formatFriendlyError(err, 'Erro ao verificar confirmação do e-mail.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Verificar confirmação de e-mail corporativo',
+        description: msg,
+        location: 'Verificação de e-mail',
+        componentOrFunction: 'handleCheckEmailVerified',
+        retry: handleCheckEmailVerified,
+      });
     } finally {
       setCheckingVerification(false);
     }
@@ -1842,7 +2871,16 @@ export default function App() {
         'Novo link de confirmação enviado. Verifique sua caixa de entrada e a pasta de spam.',
       );
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Não foi possível reenviar o e-mail de confirmação.'));
+      const msg = formatFriendlyError(err, 'Não foi possível reenviar o e-mail de confirmação.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Reenviar e-mail de confirmação',
+        description: msg,
+        location: 'Verificação de e-mail',
+        componentOrFunction: 'handleResendVerificationEmail',
+        retry: handleResendVerificationEmail,
+      });
     } finally {
       setResendingVerification(false);
     }
@@ -1857,7 +2895,16 @@ export default function App() {
       setAccessStatus('unauthenticated');
       notify('Sessão encerrada.');
     } catch (err) {
-      setErrorBanner(formatFriendlyError(err, 'Erro ao sair da conta.'));
+      const msg = formatFriendlyError(err, 'Erro ao sair da conta.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        operation: 'Encerrar sessão do usuário',
+        description: msg,
+        location: 'Cabeçalho — Sair da conta',
+        componentOrFunction: 'handleSignOut',
+        retry: handleSignOut,
+      });
     }
   };
 
@@ -1882,24 +2929,102 @@ export default function App() {
   }, [visibleRows]);
 
   const handleExportExcel = () => {
-    exportPlanToExcel(rows);
-    notify(`Exportado Excel com ${rows.length} linha(s) e 36 colunas.`);
+    try {
+      exportPlanToExcel(rows);
+      notify(`Exportado Excel com ${rows.length} linha(s) e 36 colunas.`);
+    } catch (err) {
+      const msg = formatFriendlyError(err, 'Não foi possível gerar o arquivo Excel para exportação.');
+      setErrorBanner(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'excel_import_error',
+        operation: 'Exportar plano de produção para Excel',
+        description: msg,
+        location: 'Barra de ferramentas — Exportar Excel',
+        componentOrFunction: 'handleExportExcel',
+        extraInfo: { totalLinhas: rows.length },
+      });
+    }
   };
 
   return (
     <div className="h-screen flex flex-col bg-[#f4f6f9] text-slate-900 overflow-hidden">
       {/* Cabeçalho corporativo compacto em azul-escuro */}
       <header className="h-14 px-4 sm:px-5 flex items-center justify-between gap-4 bg-[#0d2137] text-white border-b border-[#091829] shrink-0">
-        <div className="min-w-0">
-          <h1 className="font-display text-sm sm:text-base font-bold tracking-tight text-white leading-tight whitespace-nowrap truncate">
-            Gestão do Plano de Produção
-          </h1>
-          <p className="text-[11px] text-slate-300 leading-tight whitespace-nowrap truncate">
-            Planejamento e Controle da Produção
-          </p>
+        <div className="flex items-center gap-4 sm:gap-6 min-w-0">
+          <div className="min-w-0">
+            <h1 className="font-display text-sm sm:text-base font-bold tracking-tight text-white leading-tight whitespace-nowrap truncate">
+              Gestão do Plano de Produção
+            </h1>
+            <p className="text-[11px] text-slate-300 leading-tight whitespace-nowrap truncate">
+              Planejamento e Controle da Produção
+            </p>
+          </div>
+
+          {user && accessStatus === 'authorized' && currentAccess && (
+            <nav
+              className="flex items-center gap-1.5 shrink-0"
+              aria-label="Navegação principal"
+            >
+              <button
+                type="button"
+                data-testid="nav-tab-plan"
+                aria-current={activeTab === 'plan' ? 'page' : undefined}
+                onClick={() => setActiveTab('plan')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-[13px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'plan'
+                    ? 'bg-[#0070F3] text-white shadow-xs'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <Table2 className="w-3.5 h-3.5 shrink-0" />
+                <span>Gestão de Dados</span>
+              </button>
+              <button
+                type="button"
+                data-testid="nav-tab-dashboard"
+                aria-current={activeTab === 'dashboard' ? 'page' : undefined}
+                onClick={() => setActiveTab('dashboard')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-[13px] font-medium transition-colors cursor-pointer whitespace-nowrap ${
+                  activeTab === 'dashboard'
+                    ? 'bg-[#0070F3] text-white shadow-xs'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
+                }`}
+              >
+                <BarChart3 className="w-3.5 h-3.5 shrink-0" />
+                <span>Dashboard</span>
+              </button>
+            </nav>
+          )}
         </div>
 
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+          {/* Botão discreto de histórico de erros da sessão */}
+          <button
+            type="button"
+            onClick={() => openErrorHistoryModal()}
+            aria-label={
+              sessionErrorHistory.length > 0
+                ? `Histórico de erros (${sessionErrorHistory.length})`
+                : 'Histórico de erros'
+            }
+            title="Consultar histórico de erros da sessão"
+            data-testid="error-history-button"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md border transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
+              sessionErrorHistory.length > 0
+                ? 'text-rose-100 bg-rose-500/20 border-rose-400/50 hover:bg-rose-500/30'
+                : 'text-slate-300 bg-white/5 border-white/15 hover:bg-white/15 hover:text-white'
+            }`}
+          >
+            <AlertOctagon className="w-3.5 h-3.5 shrink-0" />
+            <span className="hidden lg:inline">Histórico de erros</span>
+            {sessionErrorHistory.length > 0 && (
+              <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 text-[10px] font-mono font-bold bg-rose-600 text-white rounded-full tabular-nums">
+                {sessionErrorHistory.length}
+              </span>
+            )}
+          </button>
+
           {user && accessStatus === 'authorized' && currentAccess ? (
             <>
               <span
@@ -1968,21 +3093,53 @@ export default function App() {
         </div>
       </header>
 
-      {/* Error banner */}
-      {errorBanner && (
+      {/* Error banner (com ações não destrutivas de retry/descarte quando uma gravação falha) */}
+      {(errorBanner || failedSaveAction) && (
         <div
           role="alert"
-          className="px-4 py-2 bg-rose-50 border-b border-rose-200 flex items-start justify-between gap-3 text-xs text-rose-800 shrink-0"
+          className="px-4 py-2 bg-rose-50 border-b border-rose-200 flex flex-wrap items-center justify-between gap-3 text-xs text-rose-800 shrink-0"
         >
-          <span className="break-words leading-relaxed">{errorBanner}</span>
-          <button
-            type="button"
-            onClick={() => setErrorBanner('')}
-            aria-label="Dispensar erro"
-            className="p-0.5 hover:bg-rose-100 rounded cursor-pointer shrink-0"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
+          <div className="min-w-0 flex-1 leading-relaxed">
+            {failedSaveAction && (
+              <span className="font-semibold text-rose-900 mr-1.5">
+                Não salvo ({failedSaveAction.contextLabel}):
+              </span>
+            )}
+            <span className="break-words">{failedSaveAction?.message ?? errorBanner}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {failedSaveAction && (
+              <>
+                <button
+                  type="button"
+                  disabled={savingCount > 0}
+                  onClick={() => void failedSaveAction.retry()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 disabled:opacity-60 rounded transition-colors cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Tentar novamente
+                </button>
+                <button
+                  type="button"
+                  disabled={savingCount > 0}
+                  onClick={() => failedSaveAction.discard()}
+                  className="px-2.5 py-1 text-xs font-medium text-rose-800 bg-white border border-rose-300 hover:bg-rose-100 disabled:opacity-60 rounded transition-colors cursor-pointer"
+                >
+                  Descartar alteração
+                </button>
+              </>
+            )}
+            {!failedSaveAction && (
+              <button
+                type="button"
+                onClick={() => setErrorBanner('')}
+                aria-label="Dispensar erro"
+                className="p-0.5 hover:bg-rose-100 rounded cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -2101,8 +3258,19 @@ export default function App() {
             </div>
           )}
 
-          {/* Tela única principal: Toolbar → Filtros → Tabela completa */}
-          <main className="flex-1 flex flex-col min-h-0">
+          {/* Alternância entre a aba Dashboard e a tela principal de Gestão de Dados */}
+          {activeTab === 'dashboard' ? (
+            <ProductionDashboard
+              rows={rows}
+              products={products}
+              lastSyncedAtMs={lastSyncedAtMs}
+              loading={loading}
+              userUid={user?.uid ?? null}
+              userEmail={user?.email ?? null}
+              canEditProjections={permissions.canEditCells}
+            />
+          ) : (
+            <main className="flex-1 flex flex-col min-h-0">
             {/* Barra de ferramentas horizontal organizada em dois grupos visuais */}
             <div className={`px-3 sm:px-4 py-2 bg-white border-b border-slate-200 flex items-center justify-between gap-2 shrink-0 ${selectedRowIds.size > 0 ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'}`}>
               <div className={`flex items-center gap-2 min-w-0 ${selectedRowIds.size > 0 ? 'flex-wrap' : 'flex-wrap xl:flex-nowrap'}`}>
@@ -2182,16 +3350,69 @@ export default function App() {
                   <>
                     <span aria-hidden="true" className="hidden md:block h-5 w-px bg-slate-200 shrink-0" />
 
-                    {/* Ações operacionais da planilha (preservadas integralmente) */}
+                    {/* Ações operacionais da planilha (preservadas integralmente + Ordem Mista) */}
                     <div className="flex items-center gap-1.5 shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => void handleAddEmptyRow()}
-                        className="inline-flex items-center gap-1.5 h-8 px-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                      >
-                        <Plus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                        Nova linha
-                      </button>
+                      <div ref={newRowMenuRef} className="relative">
+                        <button
+                          type="button"
+                          aria-haspopup="menu"
+                          aria-expanded={showNewRowMenu}
+                          onClick={() => setShowNewRowMenu((prev) => !prev)}
+                          className="inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
+                        >
+                          <Plus className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                          Nova linha
+                          <ChevronDown className="w-3 h-3 text-slate-400 shrink-0" />
+                        </button>
+                        {showNewRowMenu && (
+                          <div
+                            role="menu"
+                            aria-label="Opções para adicionar linha"
+                            className="absolute left-0 top-full mt-1 w-56 bg-white border border-slate-200 rounded-md shadow-lg py-1 z-40"
+                          >
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setShowNewRowMenu(false);
+                                void handleAddEmptyRow();
+                              }}
+                              className="w-full px-3 py-2 text-left hover:bg-slate-50 transition-colors cursor-pointer flex items-start gap-2.5"
+                            >
+                              <Plus className="w-3.5 h-3.5 text-slate-600 mt-0.5 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-medium text-slate-900">
+                                  Linha padrão
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  Adicionar uma linha individual no plano
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setShowNewRowMenu(false);
+                                if (requirePermission(permissions.canCreateRows)) {
+                                  setShowCreateMixedOrderModal(true);
+                                }
+                              }}
+                              className="w-full px-3 py-2 text-left hover:bg-violet-50/70 transition-colors cursor-pointer flex items-start gap-2.5 border-t border-slate-100"
+                            >
+                              <GitFork className="w-3.5 h-3.5 text-[#7C3AED] mt-0.5 shrink-0" />
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-[#7C3AED]">
+                                  Ordem Mista
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  1 lote PI vinculado a Exportação (PY/EU) + Nacional (BR)
+                                </div>
+                              </div>
+                            </button>
+                          </div>
+                        )}
+                      </div>
                       <button
                         type="button"
                         onClick={() => {
@@ -2296,6 +3517,8 @@ export default function App() {
               availableStatusesPa={availableStatusesPa}
               totalRows={rows.length}
               visibleRows={visibleRows.length}
+              uniquePiBatches={visiblePiMetrics.uniquePiBatches}
+              mixedOrderBatchesCount={visiblePiMetrics.mixedOrderBatchesCount}
               totalActiveFilterCount={activeFilterCount}
               syncStatus={syncStatus}
               syncErrorDetail={saveErrorDetail || errorBanner}
@@ -2329,6 +3552,13 @@ export default function App() {
               }
               onDuplicateRow={(id) => void handleDuplicateRow(id)}
               onCreateMixedOrder={(id) => {
+                const target = rowsRef.current.find((r) => r.id === id);
+                if (target && isMixedOrderRow(target)) {
+                  if (requirePermission(permissions.canEditCells)) {
+                    setAdjustMixedTotalRowId(id);
+                  }
+                  return;
+                }
                 if (requirePermission(permissions.canCreateRows)) {
                   setMixedOrderSourceId(id);
                 }
@@ -2337,6 +3567,14 @@ export default function App() {
               onNotify={notify}
               onValidationError={(msg) => {
                 setErrorBanner(msg);
+                reportAppError({
+                  error: new Error(msg),
+                  categoryHint: 'calculation_error',
+                  operation: 'Validar valor informado na planilha',
+                  description: msg,
+                  location: 'Planilha — Validação de campo/cálculo',
+                  componentOrFunction: 'PlanSpreadsheet.onValidationError',
+                });
               }}
               onAddEmptyRow={() => void handleAddEmptyRow()}
               onOpenImport={() => {
@@ -2346,7 +3584,8 @@ export default function App() {
               }}
               onLoadDemoRows={() => void handleLoadDemoRows()}
             />
-          </main>
+            </main>
+          )}
         </>
       )}
 
@@ -2359,6 +3598,33 @@ export default function App() {
           onClose={() => setShowAccessModal(false)}
         />
       )}
+
+      {accessStatus === 'authorized' && showCreateMixedOrderModal && permissions.canCreateRows && (
+        <CreateMixedOrderModal
+          products={products}
+          onConfirm={(draft) => handleCreateLinkedMixedOrder(draft)}
+          onClose={() => setShowCreateMixedOrderModal(false)}
+        />
+      )}
+
+      {accessStatus === 'authorized' && adjustMixedTotalRowId && permissions.canEditCells && (() => {
+        const clickedRow = rows.find((r) => r.id === adjustMixedTotalRowId);
+        if (!clickedRow) return null;
+        const siblingRow = findMixedOrderSibling(clickedRow, rows);
+        if (!siblingRow) return null;
+        const exportRow =
+          clickedRow.mixedOrderDestination === 'exportacao' ? clickedRow : siblingRow;
+        const nationalRow =
+          clickedRow.mixedOrderDestination === 'nacional' ? clickedRow : siblingRow;
+        return (
+          <AdjustMixedOrderTotalModal
+            exportRow={exportRow}
+            nationalRow={nationalRow}
+            onConfirm={(newTotal) => handleAdjustMixedOrderTotal(exportRow, nationalRow, newTotal)}
+            onClose={() => setAdjustMixedTotalRowId(null)}
+          />
+        );
+      })()}
 
       {accessStatus === 'authorized' && showBulkAddModal && permissions.canCreateRows && (
         <BulkAddRowsModal
@@ -2536,41 +3802,101 @@ export default function App() {
         />
       )}
 
-      {confirmDeleteIds && (
-        <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Confirmar exclusão de linhas"
-        >
-          <div className="w-full max-w-sm bg-white border border-slate-300 rounded-md shadow-xl p-5">
-            <h2 className="text-sm font-semibold text-slate-900 font-display">
-              Confirmar exclusão
-            </h2>
-            <p className="mt-2 text-xs text-slate-600 leading-relaxed">
-              Deseja excluir permanentemente{' '}
-              <strong className="tabular-nums">{confirmDeleteIds.length}</strong>{' '}
-              {confirmDeleteIds.length === 1 ? 'linha selecionada' : 'linhas selecionadas'}? Essa ação não pode ser desfeita.
-            </p>
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmDeleteIds(null)}
-                className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded transition-colors cursor-pointer"
-              >
-                Cancelar
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleExecuteDelete(confirmDeleteIds)}
-                className="px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded transition-colors cursor-pointer"
-              >
-                Excluir
-              </button>
+      {confirmDeleteIds && (() => {
+        const singleRow =
+          confirmDeleteIds.length === 1
+            ? rows.find((r) => r.id === confirmDeleteIds[0])
+            : undefined;
+        const linkedSibling =
+          singleRow && isMixedOrderRow(singleRow)
+            ? findMixedOrderSibling(singleRow, rows)
+            : null;
+
+        if (singleRow && linkedSibling) {
+          return (
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Confirmar exclusão de Ordem Mista"
+            >
+              <div className="w-full max-w-md bg-white border border-slate-300 rounded-md shadow-xl p-5">
+                <div className="flex items-center gap-2">
+                  <GitFork className="w-4 h-4 text-[#7C3AED] shrink-0" />
+                  <h2 className="text-sm font-semibold text-slate-900 font-display">
+                    Excluir linha de Ordem Mista
+                  </h2>
+                </div>
+                <p className="mt-2.5 text-xs text-slate-700 leading-relaxed">
+                  Esta linha pertence a uma Ordem Mista. Deseja excluir somente esta linha ou ambas as linhas vinculadas?
+                </p>
+                <div className="mt-3 px-3 py-2 rounded border border-amber-200 bg-amber-50 text-[11px] text-amber-900 leading-relaxed">
+                  Atenção: excluir somente a linha selecionada pode afetar a distribuição de volumes planejados do lote PI. A linha remanescente será preservada como registro independente, mantendo seus volumes realizados e dados de PA intactos.
+                </div>
+                <div className="mt-5 flex flex-col sm:flex-row sm:items-center sm:justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteIds(null)}
+                    className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteDelete([singleRow.id])}
+                    className="px-3 py-1.5 text-xs font-medium text-rose-700 bg-rose-50 border border-rose-200 hover:bg-rose-100 rounded transition-colors cursor-pointer"
+                  >
+                    Excluir somente a linha selecionada
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleExecuteDelete([singleRow.id, linkedSibling.id])}
+                    className="px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded transition-colors cursor-pointer"
+                  >
+                    Excluir ambas as linhas
+                  </button>
+                </div>
+              </div>
+            </div>
+          );
+        }
+
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/35 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Confirmar exclusão de linhas"
+          >
+            <div className="w-full max-w-sm bg-white border border-slate-300 rounded-md shadow-xl p-5">
+              <h2 className="text-sm font-semibold text-slate-900 font-display">
+                Confirmar exclusão
+              </h2>
+              <p className="mt-2 text-xs text-slate-600 leading-relaxed">
+                Deseja excluir permanentemente{' '}
+                <strong className="tabular-nums">{confirmDeleteIds.length}</strong>{' '}
+                {confirmDeleteIds.length === 1 ? 'linha selecionada' : 'linhas selecionadas'}? Essa ação não pode ser desfeita.
+              </p>
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteIds(null)}
+                  className="px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleExecuteDelete(confirmDeleteIds)}
+                  className="px-3.5 py-1.5 text-xs font-medium text-white bg-rose-700 hover:bg-rose-800 rounded transition-colors cursor-pointer"
+                >
+                  Excluir
+                </button>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Subtle transient confirmation toast */}
       {toastMsg && (
@@ -2582,6 +3908,10 @@ export default function App() {
           {toastMsg}
         </div>
       )}
+
+      {/* Sistema global de alertas e histórico de diagnóstico de erros */}
+      <ErrorAlertModal />
+      <ErrorHistoryModal />
     </div>
   );
 }

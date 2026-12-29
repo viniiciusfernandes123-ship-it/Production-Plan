@@ -23,6 +23,8 @@ interface PeriodFilterBarProps {
   availableStatusesPa: string[];
   totalRows: number;
   visibleRows: number;
+  uniquePiBatches?: number;
+  mixedOrderBatchesCount?: number;
   totalActiveFilterCount: number;
   syncStatus: SyncStatus;
   syncErrorDetail?: string;
@@ -40,6 +42,8 @@ export function PeriodFilterBar({
   availableStatusesPa,
   totalRows,
   visibleRows,
+  uniquePiBatches,
+  mixedOrderBatchesCount,
   totalActiveFilterCount,
   syncStatus,
   syncErrorDetail,
@@ -287,6 +291,21 @@ export function PeriodFilterBar({
               <span>de {totalRows} no plano</span>
             </>
           )}
+          {mixedOrderBatchesCount !== undefined &&
+            mixedOrderBatchesCount > 0 &&
+            uniquePiBatches !== undefined && (
+              <>
+                <span aria-hidden="true" className="text-slate-300">
+                  ·
+                </span>
+                <span
+                  title={`${mixedOrderBatchesCount} Ordem(ns) Mista(s) vinculada(s) contabilizada(s) como lote PI único (sem duplicar volumes)`}
+                  className="font-medium text-[#7C3AED]"
+                >
+                  {uniquePiBatches === 1 ? '1 lote PI' : `${uniquePiBatches} lotes PI`}
+                </span>
+              </>
+            )}
           <span aria-hidden="true" className="hidden md:inline text-slate-300">
             ·
           </span>

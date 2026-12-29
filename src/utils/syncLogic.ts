@@ -4,6 +4,7 @@ import {
   type PlanFieldKey,
   type PlanRow,
   type PlanRowFields,
+  type PlanRowUpdatePatch,
 } from '../types/plan';
 import { extractFields } from './planLogic';
 import { normalizeEmail } from './accessControlLogic';
@@ -108,7 +109,9 @@ export function detectRowEditConflict(params: {
   serverRow: PlanRow | null;
 }): RowEditConflict | null {
   const { rowId, editorEmail, expectedUpdatedAtMs, baseFields, attemptedPatch, serverRow } = params;
-  const patchKeys = Object.keys(attemptedPatch) as PlanFieldKey[];
+  const patchKeys = (Object.keys(attemptedPatch) as PlanFieldKey[]).filter(
+    (key) => key in COLUMN_LABEL_MAP,
+  );
   if (patchKeys.length === 0) return null;
 
   if (!serverRow) {
@@ -259,3 +262,142 @@ export function formatSyncTimestamp(ms?: number | null): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(d.getDate())}/${pad(d.getMonth() + 1)}/${d.getFullYear()} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
+
+/**
+ * Garante unicidade estrita de `row.id` preservando a ordem original da primeira ocorrência
+ * e mantendo a versão mais recente quando o mesmo ID aparece duplicado.
+ * Fast-path sem alocação quando todos os IDs já são únicos.
+ */
+export function dedupeRowsById(rows: PlanRow[]): PlanRow[] {
+  if (rows.length <= 1) return rows;
+  const indexById = new Map<string, number>();
+  let hasDuplicates = false;
+  for (let i = 0; i < rows.length; i++) {
+    const id = rows[i].id;
+    if (indexById.has(id)) {
+      hasDuplicates = true;
+      break;
+    }
+    indexById.set(id, i);
+  }
+  if (!hasDuplicates) return rows;
+
+  const result: PlanRow[] = [];
+  const resultIndexById = new Map<string, number>();
+  for (const row of rows) {
+    const existingIdx = resultIndexById.get(row.id);
+    if (existingIdx !== undefined) {
+      result[existingIdx] = row;
+    } else {
+      resultIndexById.set(row.id, result.length);
+      result.push(row);
+    }
+  }
+  return result;
+}
+
+/**
+ * Aplica atualizações e inserções otimistas/pós-gravação no estado local de linhas
+ * sem jamais duplicar um `row.id` — mesmo quando o listener `onSnapshot` do Firestore
+ * já entregou os novos documentos antes do `setRows` local ser executado.
+ */
+export function mergeUpsertedRowsById(
+  prev: PlanRow[],
+  creates: PlanRow[],
+  updateMap?: ReadonlyMap<string, PlanRowUpdatePatch | PlanRowFields>,
+): PlanRow[] {
+  const base = dedupeRowsById(prev);
+  const next: PlanRow[] = [];
+  const indexById = new Map<string, number>();
+
+  for (const row of base) {
+    const patch = updateMap?.get(row.id);
+    const mergedRow = patch ? { ...row, ...patch } : row;
+    indexById.set(mergedRow.id, next.length);
+    next.push(mergedRow);
+  }
+
+  for (const created of creates) {
+    const existingIdx = indexById.get(created.id);
+    if (existingIdx !== undefined) {
+      next[existingIdx] = { ...created, ...next[existingIdx] };
+    } else {
+      indexById.set(created.id, next.length);
+      next.push(created);
+    }
+  }
+
+  return next;
+}
+
+/**
+ * Mescla snapshots em tempo real vindos do Firestore com alterações locais ainda em envio
+ * ou aguardando nova tentativa após falha, evitando que uma atualização remota de outro
+ * registro ou campo apague silenciosamente o valor digitado pelo usuário.
+ */
+export function mergeLiveRowsWithPendingPatches(
+  liveRows: PlanRow[],
+  pendingPatches: ReadonlyMap<string, PlanRowUpdatePatch>,
+): PlanRow[] {
+  const uniqueLiveRows = dedupeRowsById(liveRows);
+  if (pendingPatches.size === 0) return uniqueLiveRows;
+  let touched = false;
+  const merged = uniqueLiveRows.map((row) => {
+    const patch = pendingPatches.get(row.id);
+    if (!patch || Object.keys(patch).length === 0) return row;
+    touched = true;
+    return { ...row, ...patch };
+  });
+  return touched ? merged : uniqueLiveRows;
+}
+
+export type FirestoreWriteErrorKind =
+  | 'permission'
+  | 'version_conflict'
+  | 'network'
+  | 'not_found'
+  | 'invalid_argument'
+  | 'unknown';
+
+/**
+ * Classifica códigos/mensagens de erro de escrita do Firestore diferenciando estritamente
+ * conflitos de versão/concorrência (`aborted`, `failed-precondition`, `currentDocument.updateTime`)
+ * de recusas reais de permissão (`permission-denied`).
+ */
+export function classifyFirestoreWriteError(
+  code: string,
+  message: string,
+): FirestoreWriteErrorKind {
+  const lower = `${code} ${message}`.toLowerCase();
+  if (
+    lower.includes('aborted') ||
+    lower.includes('failed-precondition') ||
+    lower.includes('currentdocument') ||
+    lower.includes('updatetime')
+  ) {
+    return 'version_conflict';
+  }
+  if (
+    lower.includes('permission-denied') ||
+    lower.includes('missing or insufficient permissions') ||
+    lower.includes('permission')
+  ) {
+    return 'permission';
+  }
+  if (
+    lower.includes('unavailable') ||
+    lower.includes('offline') ||
+    lower.includes('deadline-exceeded') ||
+    lower.includes('network')
+  ) {
+    return 'network';
+  }
+  if (lower.includes('not-found')) {
+    return 'not_found';
+  }
+  if (lower.includes('invalid-argument')) {
+    return 'invalid_argument';
+  }
+  return 'unknown';
+}
+

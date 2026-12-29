@@ -215,7 +215,24 @@ export const PLAN_COLUMN_MAP: Record<PlanFieldKey, PlanColumnDef> = PLAN_COLUMNS
 
 export type PlanRowFields = Record<PlanFieldKey, string>;
 
-export interface PlanRow extends PlanRowFields {
+export type MixedOrderDestination = 'exportacao' | 'nacional';
+export type MixedOrderExportMarket = 'PY' | 'EU';
+export type MixedOrderMarket = 'PY' | 'EU' | 'BR';
+
+/**
+ * Internal metadata persisted alongside PlanRow in Firestore (never exposed as visible columns).
+ * Empty string values indicate an unlinked/standard row.
+ */
+export interface MixedOrderMetadata {
+  mixedOrderGroupId?: string;
+  mixedOrderDestination?: MixedOrderDestination | '';
+  mixedOrderMarket?: MixedOrderMarket | '';
+  mixedOrderTotalPiDoses?: string;
+}
+
+export type PlanRowUpdatePatch = Partial<PlanRowFields> & Partial<MixedOrderMetadata>;
+
+export interface PlanRow extends PlanRowFields, MixedOrderMetadata {
   id: string;
   rowOrder: number;
   createdAtMs?: number;

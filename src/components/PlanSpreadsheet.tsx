@@ -36,11 +36,16 @@ import {
   normalizeCellString,
 } from '../utils/planLogic';
 import {
+  getMixedOrderDestinationLabel,
+  isMixedOrderRow,
+} from '../utils/mixedOrderLogic';
+import {
   buildBulkPastePlan,
   buildClearSelectionPatches,
   cellCoordKey,
   countUniqueSelectedCells,
   getSelectionEdges,
+  isMultiCellClipboardText,
   parseClipboardTsv,
   serializeSelectionToTsv,
   type BatchRowPatch,
@@ -225,10 +230,13 @@ export function PlanSpreadsheet({
   const [manualProductMode, setManualProductMode] = useState(false);
   const [manualSkuPaMode, setManualSkuPaMode] = useState(false);
   const [draftValue, setDraftValue] = useState('');
+  const [formulaBarDraft, setFormulaBarDraft] = useState<string | null>(null);
   const [filterPopover, setFilterPopover] = useState<{
     col: PlanColumnDef;
     rect: DOMRect;
   } | null>(null);
+  const skipNextInlineBlurRef = useRef(false);
+  const skipNextFormulaBlurRef = useRef(false);
   const isDraggingRef = useRef(false);
   const dragBaseRangesRef = useRef<SelectionRange[]>([]);
   const dragStartRef = useRef<CellCoord | null>(null);
@@ -585,6 +593,80 @@ export function PlanSpreadsheet({
     }
   };
 
+  // Reset buffered formula-bar draft whenever active cell changes
+  useEffect(() => {
+    setFormulaBarDraft(null);
+  }, [activeCell?.rowId, activeCell?.colIndex]);
+
+  const executeClipboardPaste = useCallback(
+    (rawText: string, anchor: CellCoord, rangesOverride?: SelectionRange[]) => {
+      if (readOnly || !rawText) return;
+      const matrix = parseClipboardTsv(rawText);
+      if (matrix.length === 0) return;
+
+      const plan = buildBulkPastePlan({
+        visibleRows,
+        activeCell: anchor,
+        ranges: rangesOverride ?? effectiveRanges,
+        matrix,
+        products,
+        columns: PLAN_COLUMNS,
+      });
+
+      if (!plan.ok) {
+        const nextInvalid = new Map<string, InvalidPasteCell>();
+        for (const inv of plan.invalidCells) {
+          nextInvalid.set(cellCoordKey(inv.rowId, inv.colIndex), inv);
+        }
+        setInvalidCells(nextInvalid);
+        onValidationError(plan.errorMessage ?? 'Colagem bloqueada por dados inválidos.');
+        return;
+      }
+
+      setInvalidCells(new Map());
+
+      // Highlight pasted destination rectangle when pasting a multi-cell matrix
+      if (plan.mode === 'matrix' && (matrix.length > 1 || (matrix[0]?.length ?? 0) > 1)) {
+        const maxCols = Math.max(...matrix.map((r) => r.length));
+        const endCoord: CellCoord = {
+          rowIndex: Math.min(visibleRows.length - 1, anchor.rowIndex + matrix.length - 1),
+          colIndex: Math.min(PLAN_COLUMNS.length - 1, anchor.colIndex + maxCols - 1),
+        };
+        setAnchorCoord(anchor);
+        setSelectionRanges([{ start: anchor, end: endCoord }]);
+      }
+
+      if (plan.patches.length === 0) {
+        onNotify('Os valores colados já correspondem aos dados atuais.');
+        return;
+      }
+
+      const label = plan.mode === 'single-fill' ? 'preenchimento em massa' : 'colagem em massa';
+      onApplyBatchPatches(plan.patches, label);
+
+      const statusNotes: string[] = [];
+      if (plan.statusPiAutoUpdatedCount > 0) {
+        statusNotes.push(`${plan.statusPiAutoUpdatedCount} Status PI → Análise CQ`);
+      }
+      if (plan.statusPaAutoUpdatedCount > 0) {
+        statusNotes.push(`${plan.statusPaAutoUpdatedCount} Status PA → Finalizado`);
+      }
+      const suffix = statusNotes.length > 0 ? ` (${statusNotes.join(', ')})` : '';
+      onNotify(
+        `Colagem concluída: ${plan.affectedCells} célula(s) em ${plan.patches.length} linha(s)${suffix}.`,
+      );
+    },
+    [
+      effectiveRanges,
+      onApplyBatchPatches,
+      onNotify,
+      onValidationError,
+      products,
+      readOnly,
+      visibleRows,
+    ],
+  );
+
   // Native paste directly onto the spreadsheet grid (atomic validation + single-fill + matrix paste)
   const handleGridPaste = (e: React.ClipboardEvent<HTMLDivElement>) => {
     if (readOnly) return;
@@ -597,61 +679,7 @@ export function PlanSpreadsheet({
     if (!text) return;
 
     e.preventDefault();
-    const matrix = parseClipboardTsv(text);
-    if (matrix.length === 0) return;
-
-    const anchor: CellCoord = { rowIndex: activeRowIndex, colIndex: activeCell.colIndex };
-    const plan = buildBulkPastePlan({
-      visibleRows,
-      activeCell: anchor,
-      ranges: effectiveRanges,
-      matrix,
-      products,
-      columns: PLAN_COLUMNS,
-    });
-
-    if (!plan.ok) {
-      const nextInvalid = new Map<string, InvalidPasteCell>();
-      for (const inv of plan.invalidCells) {
-        nextInvalid.set(cellCoordKey(inv.rowId, inv.colIndex), inv);
-      }
-      setInvalidCells(nextInvalid);
-      onValidationError(plan.errorMessage ?? 'Colagem bloqueada por dados inválidos.');
-      return;
-    }
-
-    setInvalidCells(new Map());
-
-    // Highlight pasted destination rectangle when pasting a multi-cell matrix
-    if (plan.mode === 'matrix' && (matrix.length > 1 || (matrix[0]?.length ?? 0) > 1)) {
-      const maxCols = Math.max(...matrix.map((r) => r.length));
-      const endCoord: CellCoord = {
-        rowIndex: Math.min(visibleRows.length - 1, anchor.rowIndex + matrix.length - 1),
-        colIndex: Math.min(PLAN_COLUMNS.length - 1, anchor.colIndex + maxCols - 1),
-      };
-      setAnchorCoord(anchor);
-      setSelectionRanges([{ start: anchor, end: endCoord }]);
-    }
-
-    if (plan.patches.length === 0) {
-      onNotify('Os valores colados já correspondem aos dados atuais.');
-      return;
-    }
-
-    const label = plan.mode === 'single-fill' ? 'preenchimento em massa' : 'colagem em massa';
-    onApplyBatchPatches(plan.patches, label);
-
-    const statusNotes: string[] = [];
-    if (plan.statusPiAutoUpdatedCount > 0) {
-      statusNotes.push(`${plan.statusPiAutoUpdatedCount} Status PI → Análise CQ`);
-    }
-    if (plan.statusPaAutoUpdatedCount > 0) {
-      statusNotes.push(`${plan.statusPaAutoUpdatedCount} Status PA → Finalizado`);
-    }
-    const suffix = statusNotes.length > 0 ? ` (${statusNotes.join(', ')})` : '';
-    onNotify(
-      `Colagem concluída: ${plan.affectedCells} célula(s) em ${plan.patches.length} linha(s)${suffix}.`,
-    );
+    executeClipboardPaste(text, { rowIndex: activeRowIndex, colIndex: activeCell.colIndex });
   };
 
   return (
@@ -717,26 +745,76 @@ export function PlanSpreadsheet({
           value={
             editing
               ? draftValue
-              : activeCellValue
+              : formulaBarDraft !== null
+                ? formulaBarDraft
+                : activeCellValue
           }
           onChange={(e) => {
             if (readOnly || !activeRow || !activeCol) return;
             const val = e.target.value;
             if (editing) {
               setDraftValue(val);
+            } else if (activeCol.kind === 'date') {
+              setFormulaBarDraft(null);
+              commitEdit(activeRow.id, activeCol.key, val);
             } else {
-              onUpdateCell(activeRow.id, activeCol.key, val);
+              setFormulaBarDraft(val);
+            }
+          }}
+          onPaste={(e) => {
+            if (readOnly || !activeCell || activeRowIndex < 0) return;
+            const pastedText = e.clipboardData.getData('text/plain');
+            if (isMultiCellClipboardText(pastedText)) {
+              e.preventDefault();
+              e.stopPropagation();
+              skipNextFormulaBlurRef.current = true;
+              setFormulaBarDraft(null);
+              setEditing(false);
+              setManualProductMode(false);
+              setManualSkuPaMode(false);
+              const anchor: CellCoord = {
+                rowIndex: activeRowIndex,
+                colIndex: activeCell.colIndex,
+              };
+              executeClipboardPaste(pastedText, anchor, [{ start: anchor, end: anchor }]);
+              e.currentTarget.blur();
+            }
+          }}
+          onBlur={() => {
+            if (skipNextFormulaBlurRef.current) {
+              skipNextFormulaBlurRef.current = false;
+              return;
+            }
+            if (readOnly || !activeRow || !activeCol) return;
+            if (!editing && formulaBarDraft !== null) {
+              const valueToCommit = formulaBarDraft;
+              setFormulaBarDraft(null);
+              commitEdit(activeRow.id, activeCol.key, valueToCommit);
             }
           }}
           onKeyDown={(e) => {
             if (readOnly || !activeRow || !activeCol) return;
             if (e.key === 'Enter') {
               e.preventDefault();
+              skipNextFormulaBlurRef.current = true;
               if (editing) {
                 commitEdit(activeRow.id, activeCol.key, draftValue);
                 setEditing(false);
+              } else if (formulaBarDraft !== null) {
+                const valueToCommit = formulaBarDraft;
+                setFormulaBarDraft(null);
+                commitEdit(activeRow.id, activeCol.key, valueToCommit);
               }
               moveActiveCell(1, 0);
+            } else if (e.key === 'Escape') {
+              e.preventDefault();
+              skipNextFormulaBlurRef.current = true;
+              setFormulaBarDraft(null);
+              if (editing) {
+                setDraftValue(activeCellValue);
+                setEditing(false);
+              }
+              e.currentTarget.blur();
             }
           }}
           aria-label="Barra de edição da célula ativa"
@@ -995,12 +1073,15 @@ export function PlanSpreadsheet({
                     : rowIdx % 2 === 1
                       ? 'bg-slate-50'
                       : 'bg-white';
+                const isFormalMixedOrder = isMixedOrderRow(row);
                 const batchKey = getPiBatchGroupKey(row);
                 const linkedGroup = batchKey ? piBatchGroups.get(batchKey) : undefined;
-                const isMixedLinked = Boolean(linkedGroup && linkedGroup.length >= 2);
-                const rowIndexTooltip = isMixedLinked
-                  ? `ID: ${row.id} · Ordem mista vinculada (${linkedGroup!.length} linhas no mesmo lote PI)`
-                  : `ID: ${row.id}`;
+                const isMixedLinked = isFormalMixedOrder || Boolean(linkedGroup && linkedGroup.length >= 2);
+                const rowIndexTooltip = isFormalMixedOrder
+                  ? `ID: ${row.id} · Ordem Mista · ${getMixedOrderDestinationLabel(row)}`
+                  : isMixedLinked
+                    ? `ID: ${row.id} · Ordem mista vinculada (${linkedGroup!.length} linhas no mesmo lote PI)`
+                    : `ID: ${row.id}`;
 
                 return (
                   <tr
@@ -1008,6 +1089,8 @@ export function PlanSpreadsheet({
                     data-testid="plan-row"
                     data-row-id={row.id}
                     data-batch-linked={isMixedLinked ? 'true' : undefined}
+                    data-mixed-order={isFormalMixedOrder ? 'true' : undefined}
+                    data-mixed-order-destination={row.mixedOrderDestination || undefined}
                     data-active-row={isActiveRow ? 'true' : undefined}
                     className={`group h-9 ${rowBg} hover:bg-blue-50/50 transition-colors`}
                   >
@@ -1028,14 +1111,26 @@ export function PlanSpreadsheet({
                     <td
                       title={rowIndexTooltip}
                       className={`sticky left-[36px] z-10 border-r border-b border-slate-300 shadow-[2px_0_4px_-2px_rgba(15,23,42,0.08)] px-0.5 text-center font-mono text-[11px] tabular-nums ${
-                        isMixedLinked ? 'text-blue-700 font-semibold' : isActiveRow ? 'text-blue-800 font-semibold' : 'text-slate-500'
+                        isFormalMixedOrder
+                          ? 'text-[#7C3AED] font-semibold'
+                          : isMixedLinked
+                            ? 'text-blue-700 font-semibold'
+                            : isActiveRow
+                              ? 'text-blue-800 font-semibold'
+                              : 'text-slate-500'
                       } ${stickyBg} group-hover:bg-blue-50/70`}
                     >
                       <div className="flex items-center justify-center gap-0.5">
                         {isMixedLinked && (
                           <GitFork
-                            aria-label="Ordem mista vinculada"
-                            className="w-2.5 h-2.5 text-blue-700 shrink-0"
+                            aria-label={
+                              isFormalMixedOrder
+                                ? `Ordem Mista · ${getMixedOrderDestinationLabel(row)}`
+                                : 'Ordem mista vinculada'
+                            }
+                            className={`w-2.5 h-2.5 shrink-0 ${
+                              isFormalMixedOrder ? 'text-[#7C3AED]' : 'text-blue-700'
+                            }`}
                           />
                         )}
                         <span>{rowIdx + 1}</span>
@@ -1360,7 +1455,30 @@ export function PlanSpreadsheet({
                                 maxLength={col.maxLength}
                                 value={draftValue}
                                 onChange={(e) => setDraftValue(e.target.value)}
+                                onPaste={(e) => {
+                                  if (readOnly) return;
+                                  const pastedText = e.clipboardData.getData('text/plain');
+                                  if (isMultiCellClipboardText(pastedText)) {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    skipNextInlineBlurRef.current = true;
+                                    setEditing(false);
+                                    setManualProductMode(false);
+                                    setManualSkuPaMode(false);
+                                    const anchor: CellCoord = {
+                                      rowIndex: rowIdx,
+                                      colIndex: colIdx,
+                                    };
+                                    executeClipboardPaste(pastedText, anchor, [
+                                      { start: anchor, end: anchor },
+                                    ]);
+                                  }
+                                }}
                                 onBlur={() => {
+                                  if (skipNextInlineBlurRef.current) {
+                                    skipNextInlineBlurRef.current = false;
+                                    return;
+                                  }
                                   commitEdit(row.id, col.key, draftValue);
                                   setEditing(false);
                                   setManualProductMode(false);
@@ -1369,6 +1487,7 @@ export function PlanSpreadsheet({
                                 onKeyDown={(e) => {
                                   if (e.key === 'Enter') {
                                     e.preventDefault();
+                                    skipNextInlineBlurRef.current = true;
                                     commitEdit(row.id, col.key, draftValue);
                                     setEditing(false);
                                     setManualProductMode(false);
@@ -1376,6 +1495,7 @@ export function PlanSpreadsheet({
                                     moveActiveCell(e.shiftKey ? -1 : 1, 0);
                                   } else if (e.key === 'Tab') {
                                     e.preventDefault();
+                                    skipNextInlineBlurRef.current = true;
                                     commitEdit(row.id, col.key, draftValue);
                                     setEditing(false);
                                     setManualProductMode(false);
@@ -1383,6 +1503,7 @@ export function PlanSpreadsheet({
                                     moveActiveCell(0, e.shiftKey ? -1 : 1);
                                   } else if (e.key === 'Escape') {
                                     e.preventDefault();
+                                    skipNextInlineBlurRef.current = true;
                                     setDraftValue(rawValue);
                                     setEditing(false);
                                     setManualProductMode(false);
@@ -1419,7 +1540,13 @@ export function PlanSpreadsheet({
                               )}
                               <span
                                 className={`truncate flex-1 ${
-                                  rawValue ? (statusTint ? '' : 'text-slate-900') : 'text-slate-300'
+                                  rawValue
+                                    ? isFormalMixedOrder
+                                      ? '!text-[#7C3AED]'
+                                      : statusTint
+                                        ? ''
+                                        : 'text-slate-900'
+                                    : 'text-slate-300'
                                 }`}
                               >
                                 {displayValue}
@@ -1451,9 +1578,21 @@ export function PlanSpreadsheet({
                           <button
                             type="button"
                             onClick={() => onCreateMixedOrder(row.id)}
-                            aria-label={`Criar ordem mista na linha ${rowIdx + 1}`}
-                            title="Ordem mista: adicionar outro destino PA ao mesmo lote PI (sem duplicar volume PI)"
-                            className="p-1 text-slate-500 hover:text-blue-700 hover:bg-blue-100/70 rounded transition-colors cursor-pointer"
+                            aria-label={
+                              isFormalMixedOrder
+                                ? `Ajustar volume total da Ordem Mista na linha ${rowIdx + 1}`
+                                : `Criar ordem mista na linha ${rowIdx + 1}`
+                            }
+                            title={
+                              isFormalMixedOrder
+                                ? 'Ajustar volume total planejado da Ordem Mista'
+                                : 'Ordem mista: adicionar outro destino PA ao mesmo lote PI (sem duplicar volume PI)'
+                            }
+                            className={`p-1 rounded transition-colors cursor-pointer ${
+                              isFormalMixedOrder
+                                ? 'text-[#7C3AED] hover:text-[#6D28D9] hover:bg-violet-100/70'
+                                : 'text-slate-500 hover:text-blue-700 hover:bg-blue-100/70'
+                            }`}
                           >
                             <GitFork className="w-3.5 h-3.5" />
                           </button>

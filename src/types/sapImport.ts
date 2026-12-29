@@ -59,6 +59,27 @@ export interface SapCrossChecks {
   produto: SapCheckState;
 }
 
+export interface SapMixedOrderDistribution {
+  groupId: string;
+  exportRowId: string;
+  nationalRowId: string;
+  exportMarket: string;
+  plannedExportDoses: string;
+  plannedNationalDoses: string;
+  plannedTotalDoses: string;
+  currentExportVolume: string;
+  currentNationalVolume: string;
+  newExportVolume: string;
+  newNationalVolume: string;
+  exportCurrentStatusPi: string;
+  nationalCurrentStatusPi: string;
+  exportNewStatusPi: string;
+  nationalNewStatusPi: string;
+  exportShouldUpdateStatusPi: boolean;
+  nationalShouldUpdateStatusPi: boolean;
+  exceededPlannedTotal: boolean;
+}
+
 export interface SapPreviewItem {
   sourceRowNumber: number;
   ordem: string;
@@ -84,6 +105,7 @@ export interface SapPreviewItem {
   checks: SapCrossChecks;
   inconsistencyCode?: SapInconsistencyCode;
   statusMessage: string;
+  mixedOrderDistribution?: SapMixedOrderDistribution;
 }
 
 export interface SapImportSummary {

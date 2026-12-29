@@ -31,6 +31,7 @@ import {
   isValidEmailAddress,
   normalizeEmail,
 } from '../utils/accessControlLogic';
+import { reportAppError } from '../services/errorMonitor';
 
 interface AccessManagementModalProps {
   actorUid: string;
@@ -91,7 +92,18 @@ export function AccessManagementModal({
       const list = await fetchAuthorizedUsers();
       setUsers(list);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao carregar usuários autorizados.');
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar usuários autorizados.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sync_error',
+        operation: 'Carregar lista de usuários autorizados',
+        description: msg,
+        location: 'Gerenciamento de Acessos',
+        componentOrFunction: 'AccessManagementModal.loadUsers',
+        firestorePath: 'authorizedUsers',
+        retry: loadUsers,
+      });
     } finally {
       setLoadingUsers(false);
     }
@@ -104,7 +116,18 @@ export function AccessManagementModal({
       const logs = await fetchAuditLogs(150);
       setAuditLogs(logs);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao carregar histórico de alterações.');
+      const msg = err instanceof Error ? err.message : 'Erro ao carregar histórico de alterações.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sync_error',
+        operation: 'Carregar histórico de auditoria',
+        description: msg,
+        location: 'Gerenciamento de Acessos — Auditoria',
+        componentOrFunction: 'AccessManagementModal.loadAudit',
+        firestorePath: 'auditLogs',
+        retry: loadAudit,
+      });
     } finally {
       setLoadingAudit(false);
     }
@@ -170,7 +193,18 @@ export function AccessManagementModal({
       setNewRole('viewer');
       onNotify(`Acesso concedido para ${created.email} (${formatRoleLabel(created.role)}).`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Não foi possível adicionar o usuário.');
+      const msg = err instanceof Error ? err.message : 'Não foi possível adicionar o usuário.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Adicionar usuário autorizado',
+        description: msg,
+        location: 'Gerenciamento de Acessos',
+        componentOrFunction: 'AccessManagementModal.handleAddUser',
+        firestorePath: 'authorizedUsers',
+        unsavedChanges: true,
+      });
     } finally {
       setAdding(false);
     }
@@ -209,7 +243,19 @@ export function AccessManagementModal({
       );
       onNotify(`Perfil de ${target.email} alterado para ${formatRoleLabel(nextRole)}.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao alterar perfil.');
+      const msg = err instanceof Error ? err.message : 'Erro ao alterar perfil.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Alterar perfil de acesso do usuário',
+        description: msg,
+        location: 'Gerenciamento de Acessos',
+        componentOrFunction: 'AccessManagementModal.handleChangeRole',
+        affectedRecordIds: [target.id],
+        firestorePath: 'authorizedUsers',
+        unsavedChanges: true,
+      });
     } finally {
       setSavingId(null);
     }
@@ -249,7 +295,19 @@ export function AccessManagementModal({
       );
       onNotify(`Usuário ${target.email} marcado como ${nextActive ? 'Ativo' : 'Inativo'}.`);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao atualizar situação do usuário.');
+      const msg = err instanceof Error ? err.message : 'Erro ao atualizar situação do usuário.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Alterar status ativo/inativo do usuário',
+        description: msg,
+        location: 'Gerenciamento de Acessos',
+        componentOrFunction: 'AccessManagementModal.handleToggleActive',
+        affectedRecordIds: [target.id],
+        firestorePath: 'authorizedUsers',
+        unsavedChanges: true,
+      });
     } finally {
       setSavingId(null);
     }
@@ -278,7 +336,19 @@ export function AccessManagementModal({
       onNotify(`Acesso de ${target.email} revogado com sucesso.`);
       setPendingRevoke(null);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao revogar acesso.');
+      const msg = err instanceof Error ? err.message : 'Erro ao revogar acesso.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'save_error',
+        operation: 'Revogar acesso do usuário',
+        description: msg,
+        location: 'Gerenciamento de Acessos',
+        componentOrFunction: 'AccessManagementModal.handleConfirmRevoke',
+        affectedRecordIds: [target.id],
+        firestorePath: 'authorizedUsers',
+        unsavedChanges: true,
+      });
     } finally {
       setSavingId(null);
     }

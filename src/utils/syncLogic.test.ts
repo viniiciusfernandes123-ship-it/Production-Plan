@@ -2,9 +2,13 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createEmptyRow } from './planLogic';
 import {
+  classifyFirestoreWriteError,
+  dedupeRowsById,
   deriveSyncStatus,
   detectRowEditConflict,
   formatSyncTimestamp,
+  mergeLiveRowsWithPendingPatches,
+  mergeUpsertedRowsById,
   SYNC_STATUS_LABELS,
   validateMigrationRows,
 } from './syncLogic';
@@ -236,9 +240,131 @@ describe('syncLogic', () => {
     assert.equal(summary.duplicateIdsResolved, 1);
   });
 
+  it('does not trigger a false conflict when Mixed Order internal metadata keys are included in attemptedPatch', () => {
+    const serverRow = createEmptyRow(
+      0,
+      {
+        produto: 'MASTERFIX L PREMIER (2000 ML)',
+        planoVolumePiDoses: '15000',
+        planoVolumePiSache: '750',
+      },
+      'row_mix_exp',
+    );
+    serverRow.mixedOrderGroupId = 'mix_abc123';
+    serverRow.mixedOrderDestination = 'exportacao';
+    serverRow.mixedOrderMarket = 'PY';
+    serverRow.mixedOrderTotalPiDoses = '50027';
+    serverRow.updatedAtMs = 1_700_000_000_000;
+    serverRow.updatedByEmail = 'admin@empresa.com';
+
+    const conflict = detectRowEditConflict({
+      rowId: 'row_mix_exp',
+      editorEmail: 'admin@empresa.com',
+      expectedUpdatedAtMs: 1_700_000_000_000,
+      baseFields: {
+        produto: 'MASTERFIX L PREMIER (2000 ML)',
+        planoVolumePiDoses: '15000',
+        planoVolumePiSache: '750',
+      },
+      attemptedPatch: {
+        planoVolumePiDoses: '15000',
+        planoVolumePiSache: '750',
+        // @ts-expect-error simulating PlanRowUpdatePatch carrying mixedOrderTotalPiDoses
+        mixedOrderTotalPiDoses: '60000',
+      },
+      serverRow,
+    });
+
+    assert.equal(conflict, null);
+  });
+
   it('formats timestamps consistently in pt-BR DD/MM/AAAA HH:mm:ss', () => {
     assert.equal(formatSyncTimestamp(null), '—');
     const sample = new Date(2026, 11, 28, 9, 5, 7).getTime();
     assert.equal(formatSyncTimestamp(sample), '28/12/2026 09:05:07');
   });
+
+  it('preserves pending unsaved patches when live Firestore snapshots arrive while keeping remote changes on other rows/fields', () => {
+    const rowA = createEmptyRow(0, { ordemPi: '1000', lotePi: 'L01', statusPi: 'Análise CQ' }, 'row_a');
+    const rowB = createEmptyRow(1, { ordemPi: '2000', statusPa: 'Finalizado' }, 'row_b');
+    const pending = new Map([['row_a', { ordemPi: '1009999', lotePi: 'L99' }]]);
+
+    const merged = mergeLiveRowsWithPendingPatches([rowA, rowB], pending);
+    assert.equal(merged[0].ordemPi, '1009999');
+    assert.equal(merged[0].lotePi, 'L99');
+    // Remote change on untouched field of the same row is preserved
+    assert.equal(merged[0].statusPi, 'Análise CQ');
+    // Unrelated row comes straight from server
+    assert.equal(merged[1].statusPa, 'Finalizado');
+  });
+
+  it('strictly separates Firestore version/concurrency conflicts from permission-denied errors', () => {
+    assert.equal(
+      classifyFirestoreWriteError('failed-precondition', 'currentDocument.updateTime mismatch'),
+      'version_conflict',
+    );
+    assert.equal(
+      classifyFirestoreWriteError('aborted', 'Transaction aborted due to concurrent update'),
+      'version_conflict',
+    );
+    assert.equal(
+      classifyFirestoreWriteError('permission-denied', 'Missing or insufficient permissions.'),
+      'permission',
+    );
+    assert.equal(
+      classifyFirestoreWriteError('unavailable', 'The service is currently unavailable.'),
+      'network',
+    );
+    assert.equal(classifyFirestoreWriteError('not-found', 'No document to update'), 'not_found');
+    assert.equal(classifyFirestoreWriteError('invalid-argument', 'Field exceeds limit'), 'invalid_argument');
+  });
+
+  it('dedupeRowsById preserves reference when unique and removes duplicates keeping latest version', () => {
+    const r1 = createEmptyRow(0, { produto: 'Produto A', ordemPi: '100' }, 'row_68785cdc665044be');
+    const r2 = createEmptyRow(1, { produto: 'Produto B', ordemPi: '200' }, 'row_def67d2990fa49f6');
+    const uniqueList = [r1, r2];
+    assert.equal(dedupeRowsById(uniqueList), uniqueList);
+
+    const r1Updated = createEmptyRow(0, { produto: 'Produto A', ordemPi: '101' }, 'row_68785cdc665044be');
+    const deduped = dedupeRowsById([r1, r2, r1Updated]);
+    assert.equal(deduped.length, 2);
+    assert.deepEqual(
+      deduped.map((r) => r.id),
+      ['row_68785cdc665044be', 'row_def67d2990fa49f6'],
+    );
+    assert.equal(deduped[0].ordemPi, '101');
+  });
+
+  it('mergeUpsertedRowsById prevents duplicate React keys when onSnapshot already delivered imported rows before setRows runs', () => {
+    const existing = createEmptyRow(0, { ordemPi: '1000', produto: 'MASTERFIX L PREMIER (2000 ML)' }, 'row_existing');
+    const created1 = createEmptyRow(1, { ordemPi: '1001', produto: 'MASTERFIX L PREMIER (2000 ML)' }, 'row_68785cdc665044be');
+    const created2 = createEmptyRow(2, { ordemPi: '1002', produto: 'MASTERFIX DUAL FORCE (2000 ML)' }, 'row_def67d2990fa49f6');
+    const created3 = createEmptyRow(3, { ordemPi: '1003', produto: 'MASTERFIX L PREMIER (2000 ML)' }, 'row_7550e726e36943bd');
+
+    // Simulate onSnapshot firing while await batchUpsertWorkspaceRows was resolving:
+    // prev already contains created1 and created2 from the live Firestore snapshot!
+    const prevAfterSnapshot = [existing, { ...created1, updatedAtMs: 1_700_000_000_000 }, created2];
+    const updateMap = new Map([['row_existing', { statusPi: 'Análise CQ' }]]);
+
+    const next = mergeUpsertedRowsById(prevAfterSnapshot, [created1, created2, created3], updateMap);
+    const ids = next.map((r) => r.id);
+    assert.equal(new Set(ids).size, ids.length, 'All row IDs must remain strictly unique');
+    assert.deepEqual(ids, [
+      'row_existing',
+      'row_68785cdc665044be',
+      'row_def67d2990fa49f6',
+      'row_7550e726e36943bd',
+    ]);
+    assert.equal(next[0].statusPi, 'Análise CQ');
+    assert.equal(next[1].updatedAtMs, 1_700_000_000_000);
+  });
+
+  it('mergeLiveRowsWithPendingPatches deduplicates rows if an upstream array contains repeated IDs', () => {
+    const rowA = createEmptyRow(0, { ordemPi: '1000' }, 'row_dup');
+    const rowADup = createEmptyRow(0, { ordemPi: '1001' }, 'row_dup');
+    const merged = mergeLiveRowsWithPendingPatches([rowA, rowADup], new Map());
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].ordemPi, '1001');
+  });
 });
+

@@ -14,9 +14,14 @@ import type {
 } from '../types/sapImport';
 import {
   decimalsEqual,
+  formatIntegerWithThousandDots,
   normalizeHeaderName,
   stripThousandSeparatorsForStorage,
 } from './planLogic';
+import {
+  distributeSapPiRealizedForMixedOrder,
+  resolveMixedOrderPair,
+} from './mixedOrderLogic';
 
 export const SAP_REQUIRED_FIELD_LABELS: Record<SapFieldKey, string> = {
   ordem: 'Ordem',
@@ -668,6 +673,243 @@ export function buildSapImportPreview(
 
     // Caso especial: ORDEM MISTA (> 1 linha do plano vinculada à mesma Ordem PI)
     if (orderMatches.length > 1) {
+      const linkedMixedPair = resolveMixedOrderPair(orderMatches);
+
+      if (linkedMixedPair) {
+        const { groupId, exportRow, nationalRow } = linkedMixedPair;
+        const pairSkuOk = Boolean(material) && skuMatches.length === 2;
+        const pairProdOk = Boolean(textoBreve) && productMatches.length === 2;
+
+        if (!pairSkuOk) {
+          inconsistencyCount++;
+          divergenceCount++;
+          items.push(
+            makeItem({
+              appOrdemPi: appOrdemSummary,
+              appSkuPi: appSkuSummary,
+              appProduto: appProductSummary,
+              matchedViaAlias: false,
+              matchedRowCount: 2,
+              matchedRowId: null,
+              currentVolume: '',
+              newVolume: '',
+              status: 'inconsistency',
+              validationResult: 'DIVERGÊNCIA DE SKU',
+              tone: 'red',
+              checks: { ordem: 'approved', sku: 'mismatch', produto: 'pending' },
+              inconsistencyCode: material ? 'sku_mismatch' : 'missing_sku',
+              statusMessage: material
+                ? `Ordem Mista vinculada com SKU divergente (SAP: ${material} · Base: ${appSkuSummary || '—'}).`
+                : `SKU (Material) não informado no relatório SAP.`,
+            }),
+          );
+          continue;
+        }
+
+        if (!pairProdOk) {
+          inconsistencyCount++;
+          divergenceCount++;
+          items.push(
+            makeItem({
+              appOrdemPi: appOrdemSummary,
+              appSkuPi: appSkuSummary,
+              appProduto: appProductSummary,
+              matchedViaAlias: false,
+              matchedRowCount: 2,
+              matchedRowId: null,
+              currentVolume: '',
+              newVolume: '',
+              status: 'inconsistency',
+              validationResult: 'DIVERGÊNCIA DE PRODUTO',
+              tone: 'red',
+              checks: { ordem: 'approved', sku: 'approved', produto: 'mismatch' },
+              inconsistencyCode: textoBreve ? 'product_mismatch' : 'missing_product',
+              statusMessage: textoBreve
+                ? `Ordem Mista vinculada com descrição de produto não reconhecida no cadastro.`
+                : `Texto breve material não informado no relatório SAP.`,
+            }),
+          );
+          continue;
+        }
+
+        matchedInBase++;
+        const matchedViaAlias = productMatches.some((d) => d.res.viaAlias);
+
+        if (!unitResult.ok) {
+          inconsistencyCount++;
+          divergenceCount++;
+          items.push(
+            makeItem({
+              appOrdemPi: appOrdemSummary,
+              appSkuPi: appSkuSummary,
+              appProduto: appProductSummary,
+              matchedViaAlias,
+              matchedRowCount: 2,
+              matchedRowId: exportRow.id,
+              currentVolume: '',
+              newVolume: '',
+              status: 'inconsistency',
+              validationResult: 'DIVERGÊNCIA',
+              tone: 'red',
+              checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
+              inconsistencyCode: 'incompatible_unit',
+              statusMessage: unitResult.message ?? 'Unidade de medida incompatível.',
+            }),
+          );
+          continue;
+        }
+
+        if (!qtyResult.ok) {
+          inconsistencyCount++;
+          const isAmbiguous = qtyResult.errorCode === 'ambiguous_quantity';
+          if (isAmbiguous) {
+            reviewCount++;
+          } else {
+            divergenceCount++;
+          }
+          items.push(
+            makeItem({
+              appOrdemPi: appOrdemSummary,
+              appSkuPi: appSkuSummary,
+              appProduto: appProductSummary,
+              matchedViaAlias,
+              matchedRowCount: 2,
+              matchedRowId: exportRow.id,
+              currentVolume: '',
+              newVolume: '',
+              status: 'inconsistency',
+              validationResult: isAmbiguous ? 'REVISÃO NECESSÁRIA' : 'DIVERGÊNCIA',
+              tone: isAmbiguous ? 'yellow' : 'red',
+              checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
+              inconsistencyCode: (qtyResult.errorCode ?? 'invalid_quantity') as SapInconsistencyCode,
+              statusMessage: qtyResult.message ?? 'Quantidade inválida.',
+            }),
+          );
+          continue;
+        }
+
+        const sapQtyNum = Number(qtyResult.storageValue.replace(',', '.'));
+        const dist = distributeSapPiRealizedForMixedOrder(sapQtyNum, exportRow, nationalRow);
+        const newExportStr = String(dist.exportRealizedDoses);
+        const newNationalStr = String(dist.nationalRealizedDoses);
+        const currentExportVolume = exportRow.volumeRealizadoPiDoses ?? '';
+        const currentNationalVolume = nationalRow.volumeRealizadoPiDoses ?? '';
+        const exportCurrentStatusPi = (exportRow.statusPi ?? '').trim();
+        const nationalCurrentStatusPi = (nationalRow.statusPi ?? '').trim();
+
+        const isPositiveTotal = dist.sapQtyDoses > 0;
+        const exportShouldUpdateStatusPi = isPositiveTotal && exportCurrentStatusPi !== 'Análise CQ';
+        const nationalShouldUpdateStatusPi = isPositiveTotal && nationalCurrentStatusPi !== 'Análise CQ';
+        const exportNewStatusPi = exportShouldUpdateStatusPi ? 'Análise CQ' : exportCurrentStatusPi;
+        const nationalNewStatusPi = nationalShouldUpdateStatusPi ? 'Análise CQ' : nationalCurrentStatusPi;
+
+        const exportVolChanged = !valuesAreEqualForIdempotency(currentExportVolume, newExportStr);
+        const nationalVolChanged = !valuesAreEqualForIdempotency(currentNationalVolume, newNationalStr);
+        const anyChange =
+          exportVolChanged ||
+          nationalVolChanged ||
+          exportShouldUpdateStatusPi ||
+          nationalShouldUpdateStatusPi;
+
+        const exportMarket =
+          exportRow.mixedOrderMarket === 'PY' || exportRow.mixedOrderMarket === 'EU'
+            ? exportRow.mixedOrderMarket
+            : 'EXP';
+
+        const mixedOrderDistribution = {
+          groupId,
+          exportRowId: exportRow.id,
+          nationalRowId: nationalRow.id,
+          exportMarket,
+          plannedExportDoses: String(dist.plannedExportDoses),
+          plannedNationalDoses: String(dist.plannedNationalDoses),
+          plannedTotalDoses: String(dist.plannedTotalDoses),
+          currentExportVolume,
+          currentNationalVolume,
+          newExportVolume: newExportStr,
+          newNationalVolume: newNationalStr,
+          exportCurrentStatusPi,
+          nationalCurrentStatusPi,
+          exportNewStatusPi,
+          nationalNewStatusPi,
+          exportShouldUpdateStatusPi,
+          nationalShouldUpdateStatusPi,
+          exceededPlannedTotal: dist.exceededPlannedTotal,
+        };
+
+        mixedOrderCount++;
+
+        if (!anyChange) {
+          unchangedCount++;
+          reviewCount++;
+          items.push(
+            makeItem({
+              appOrdemPi: appOrdemSummary,
+              appSkuPi: appSkuSummary,
+              appProduto: appProductSummary,
+              matchedViaAlias,
+              matchedRowCount: 2,
+              matchedRowId: exportRow.id,
+              currentVolume: String(
+                (Number(currentExportVolume) || 0) + (Number(currentNationalVolume) || 0),
+              ),
+              newVolume: qtyResult.storageValue,
+              currentStatusPi: exportCurrentStatusPi,
+              newStatusPi: exportCurrentStatusPi,
+              shouldUpdateStatusPi: false,
+              status: 'unchanged',
+              validationResult: 'REVISÃO NECESSÁRIA',
+              tone: 'yellow',
+              checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
+              statusMessage:
+                'Ordem Mista já atualizada com a mesma distribuição Exportação/Nacional e Status PI na base.',
+              mixedOrderDistribution,
+            }),
+          );
+          continue;
+        }
+
+        readyToUpdate++;
+        const excessAlert = dist.exceededPlannedTotal
+          ? ` Atenção: quantidade SAP (${formatIntegerWithThousandDots(String(dist.sapQtyDoses))}) excede o total planejado (${formatIntegerWithThousandDots(String(dist.plannedTotalDoses))}); excedente alocado na linha Nacional.`
+          : '';
+        const statusSummary =
+          exportShouldUpdateStatusPi || nationalShouldUpdateStatusPi
+            ? ' Status PI → "Análise CQ" nas duas linhas.'
+            : !isPositiveTotal
+              ? ' Quantidade zero mantém Status PI existente.'
+              : '';
+
+        items.push(
+          makeItem({
+            appOrdemPi: appOrdemSummary,
+            appSkuPi: appSkuSummary,
+            appProduto: appProductSummary,
+            matchedViaAlias,
+            matchedRowCount: 2,
+            matchedRowId: exportRow.id,
+            currentVolume:
+              currentExportVolume || currentNationalVolume
+                ? String(
+                    (Number(currentExportVolume) || 0) + (Number(currentNationalVolume) || 0),
+                  )
+                : '',
+            newVolume: qtyResult.storageValue,
+            currentStatusPi: exportCurrentStatusPi,
+            newStatusPi: isPositiveTotal ? 'Análise CQ' : exportCurrentStatusPi,
+            shouldUpdateStatusPi: exportShouldUpdateStatusPi || nationalShouldUpdateStatusPi,
+            status: 'ready_to_update',
+            validationResult: 'APROVADO',
+            tone: 'green',
+            checks: { ordem: 'approved', sku: 'approved', produto: 'approved' },
+            statusMessage: `Ordem Mista (${exportMarket}/BR): Exportação ${formatIntegerWithThousandDots(newExportStr)} · Nacional ${formatIntegerWithThousandDots(newNationalStr)}.${statusSummary}${excessAlert}`,
+            mixedOrderDistribution,
+          }),
+        );
+        continue;
+      }
+
+      // Caso legado/ambíguo: >1 linha com mesma Ordem PI SEM vínculo formal de Ordem Mista
       const skuCheckState = !material
         ? 'mismatch'
         : skuMatches.length > 0
@@ -735,7 +977,7 @@ export function buildSapImportPreview(
         continue;
       }
 
-      // Ordem mista com SKU e Produto compatíveis -> Revisão necessária (amarelo), preserva ordens mistas
+      // Linhas duplicadas sem vínculo formal -> Revisão necessária (amarelo), bloqueia atualização automática
       mixedOrderCount++;
       reviewCount++;
       inconsistencyCount++;
@@ -754,7 +996,7 @@ export function buildSapImportPreview(
           tone: 'yellow',
           checks: { ordem: 'review', sku: 'approved', produto: 'approved' },
           inconsistencyCode: 'ambiguous_base_match',
-          statusMessage: `Mais de uma linha do plano (${orderMatches.length}) vinculada à mesma ordem PI. Atualização automática bloqueada para preservar ordens mistas e não duplicar volumes.`,
+          statusMessage: `Mais de uma linha do plano (${orderMatches.length}) vinculada à mesma ordem PI sem vínculo formal de Ordem Mista. Atualização automática bloqueada para não duplicar volumes.`,
         }),
       );
       continue;
@@ -1033,9 +1275,58 @@ export function buildSapUpdateOperations(
   const rowMap = new Map(existingRows.map((r) => [r.id, r]));
   const ops: SapVolumeUpdateOp[] = [];
   for (const item of preview.items) {
-    if (item.status !== 'ready_to_update' || item.validationResult !== 'APROVADO' || !item.matchedRowId) {
+    if (item.status !== 'ready_to_update' || item.validationResult !== 'APROVADO') {
       continue;
     }
+
+    if (item.mixedOrderDistribution) {
+      const dist = item.mixedOrderDistribution;
+      const exportRow = rowMap.get(dist.exportRowId);
+      const nationalRow = rowMap.get(dist.nationalRowId);
+      if (exportRow) {
+        const prevStatus = exportRow.statusPi ?? '';
+        const nextStatus = dist.exportShouldUpdateStatusPi ? dist.exportNewStatusPi : prevStatus;
+        ops.push({
+          rowId: exportRow.id,
+          newVolumeRealizadoPiDoses: dist.newExportVolume,
+          shouldUpdateStatusPi: dist.exportShouldUpdateStatusPi,
+          newStatusPi: nextStatus,
+          change: {
+            rowId: exportRow.id,
+            ordemPi: exportRow.ordemPi,
+            skuPi: exportRow.skuPi,
+            produto: `${exportRow.produto} [Ordem Mista · Exportação ${dist.exportMarket}]`,
+            previousValue: exportRow.volumeRealizadoPiDoses ?? '',
+            newValue: dist.newExportVolume,
+            previousStatusPi: prevStatus,
+            newStatusPi: nextStatus,
+          },
+        });
+      }
+      if (nationalRow) {
+        const prevStatus = nationalRow.statusPi ?? '';
+        const nextStatus = dist.nationalShouldUpdateStatusPi ? dist.nationalNewStatusPi : prevStatus;
+        ops.push({
+          rowId: nationalRow.id,
+          newVolumeRealizadoPiDoses: dist.newNationalVolume,
+          shouldUpdateStatusPi: dist.nationalShouldUpdateStatusPi,
+          newStatusPi: nextStatus,
+          change: {
+            rowId: nationalRow.id,
+            ordemPi: nationalRow.ordemPi,
+            skuPi: nationalRow.skuPi,
+            produto: `${nationalRow.produto} [Ordem Mista · Nacional BR]`,
+            previousValue: nationalRow.volumeRealizadoPiDoses ?? '',
+            newValue: dist.newNationalVolume,
+            previousStatusPi: prevStatus,
+            newStatusPi: nextStatus,
+          },
+        });
+      }
+      continue;
+    }
+
+    if (!item.matchedRowId) continue;
     const existing = rowMap.get(item.matchedRowId);
     if (!existing) continue;
     const prevStatusPi = existing.statusPi ?? '';

@@ -255,3 +255,103 @@ test('buildClearSelectionPatches clears only non-empty selected cells', () => {
   assert.equal(patches[0].patch.ordemPi, '');
   assert.equal(patches[0].patch.lotePi, '');
 });
+
+test('isMultiCellClipboardText detects Excel tabs and multi-row blocks while ignoring single-cell trailing newlines', async () => {
+  const { isMultiCellClipboardText } = await import('./spreadsheetGridLogic');
+  assert.equal(isMultiCellClipboardText('1070433\t0000106647'), true);
+  assert.equal(isMultiCellClipboardText('1070433\t0000106647\r\n'), true);
+  assert.equal(isMultiCellClipboardText('1070433\n1070434'), true);
+  assert.equal(isMultiCellClipboardText('1070433\r\n'), false);
+  assert.equal(isMultiCellClipboardText('1070433'), false);
+  assert.equal(isMultiCellClipboardText(''), false);
+});
+
+test('Excel paste "1070433\\t0000106647" on Ordem (PA) of Mixed Order distributes into ordemPa + lotePa without touching sibling', async () => {
+  const { createLinkedMixedOrderRows, expandBatchPatchesWithMixedOrderSync } = await import(
+    './mixedOrderLogic'
+  );
+  const { exportRow, nationalRow } = createLinkedMixedOrderRows({
+    produto: 'MASTERFIX L PREMIER (2000 ML)',
+    biorreator: 'BIO-11 (5000L)',
+    dataEnvasePi: '2026-06-10',
+    exportMarket: 'PY',
+    totalPiDoses: '50027',
+    exportPiDoses: '15000',
+    startRowOrder: 0,
+    products: PRODUCT_CATALOG,
+  });
+  const rows = [exportRow, nationalRow];
+  const matrix = parseClipboardTsv('1070433\t0000106647\r\n');
+  const plan = buildBulkPastePlan({
+    visibleRows: rows,
+    activeCell: { rowIndex: 0, colIndex: colIdx('ordemPa') },
+    ranges: [
+      {
+        start: { rowIndex: 0, colIndex: colIdx('ordemPa') },
+        end: { rowIndex: 0, colIndex: colIdx('ordemPa') },
+      },
+    ],
+    matrix,
+    products: PRODUCT_CATALOG,
+    columns: PLAN_COLUMNS,
+  });
+
+  assert.equal(plan.ok, true);
+  assert.equal(plan.patches.length, 1);
+  assert.equal(plan.patches[0].rowId, exportRow.id);
+  assert.equal(plan.patches[0].patch.ordemPa, '1070433');
+  assert.equal(plan.patches[0].patch.lotePa, '0000106647');
+  assert.equal(plan.patches[0].patch.ordemPa?.includes('\t'), false);
+
+  const expanded = expandBatchPatchesWithMixedOrderSync(plan.patches, rows);
+  assert.equal(expanded.length, 1);
+  assert.equal(expanded[0].rowId, exportRow.id);
+});
+
+test('Excel paste "00088123\\t0000106647" on Ordem (PI) of Mixed Order distributes into ordemPi + lotePi and syncs both to linked sibling', async () => {
+  const { createLinkedMixedOrderRows, expandBatchPatchesWithMixedOrderSync } = await import(
+    './mixedOrderLogic'
+  );
+  const { exportRow, nationalRow } = createLinkedMixedOrderRows({
+    produto: 'MASTERFIX L PREMIER (2000 ML)',
+    biorreator: 'BIO-11 (5000L)',
+    dataEnvasePi: '2026-06-10',
+    exportMarket: 'PY',
+    totalPiDoses: '50027',
+    exportPiDoses: '15000',
+    startRowOrder: 0,
+    products: PRODUCT_CATALOG,
+  });
+  const rows = [exportRow, nationalRow];
+  const matrix = parseClipboardTsv('00088123\t0000106647');
+  const plan = buildBulkPastePlan({
+    visibleRows: rows,
+    activeCell: { rowIndex: 0, colIndex: colIdx('ordemPi') },
+    ranges: [
+      {
+        start: { rowIndex: 0, colIndex: colIdx('ordemPi') },
+        end: { rowIndex: 0, colIndex: colIdx('ordemPi') },
+      },
+    ],
+    matrix,
+    products: PRODUCT_CATALOG,
+    columns: PLAN_COLUMNS,
+  });
+
+  assert.equal(plan.ok, true);
+  const expanded = expandBatchPatchesWithMixedOrderSync(plan.patches, rows);
+  assert.equal(expanded.length, 2);
+  const expPatch = expanded.find((p) => p.rowId === exportRow.id)?.patch;
+  const nacPatch = expanded.find((p) => p.rowId === nationalRow.id)?.patch;
+  assert.equal(expPatch?.ordemPi, '00088123');
+  assert.equal(expPatch?.lotePi, '0000106647');
+  assert.equal(nacPatch?.ordemPi, '00088123');
+  assert.equal(nacPatch?.lotePi, '0000106647');
+});
+
+test('normalizeCellString strips raw tabs and single-cell newlines from code columns while keeping longtext newlines', async () => {
+  const { normalizeCellString } = await import('./planLogic');
+  assert.equal(normalizeCellString('1070433\t0000106647', 'ordemPa'), '1070433 0000106647');
+  assert.equal(normalizeCellString('  0000106647\r\n ', 'lotePa'), '0000106647');
+  assert.equal(normalizeCellString('Linha 1\nLinha 2\tOK', 'comentariosPa'), 'Linha 1\nLinha 2 OK');
+});

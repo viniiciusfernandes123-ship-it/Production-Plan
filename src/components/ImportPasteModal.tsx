@@ -28,6 +28,7 @@ import {
   parseDelimitedMatrix,
   resolveColumnKeyFromHeader,
 } from '../utils/planLogic';
+import { reportAppError } from '../services/errorMonitor';
 
 interface ImportPasteModalProps {
   existingRows: PlanRow[];
@@ -110,11 +111,21 @@ export function ImportPasteModal({
         `${file.name} (aba "${parsed.sheetName}") · ${parsed.rows.length} linha(s) lida(s) · ${parsed.matchedColumns} de ${PLAN_COLUMNS.length} coluna(s) reconhecida(s)${unmatchedNote}`,
       );
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Erro ao ler o arquivo Excel.');
+      const msg = err instanceof Error ? err.message : 'Erro ao ler o arquivo Excel.';
+      setErrorMsg(msg);
       setIncomingRows([]);
       setMatchedLabels([]);
       setUnmatchedLabels([]);
       setSourceInfo('');
+      reportAppError({
+        error: err,
+        categoryHint: 'excel_import_error',
+        operation: 'Ler arquivo Excel para importação',
+        description: msg,
+        location: 'Importação Excel (ImportPasteModal)',
+        componentOrFunction: 'handleFileSelected',
+        extraInfo: { arquivo: file.name },
+      });
     }
   }
 
@@ -129,33 +140,50 @@ export function ImportPasteModal({
       setSourceInfo('');
       return;
     }
-    const delimiter = raw.includes('\t') ? '\t' : raw.includes(';') ? ';' : '\t';
-    const matrix = parseDelimitedMatrix(raw, delimiter);
-    const mapped = mapMatrixToIncomingRows(matrix, 0);
-    setIncomingRows(mapped.rows);
-    if (mapped.detectedHeader && matrix[0]) {
-      const recognized: string[] = [];
-      const ignored: string[] = [];
-      for (const h of matrix[0]) {
-        const key = resolveColumnKeyFromHeader(h);
-        if (key) {
-          recognized.push(PLAN_COLUMN_MAP[key].label);
-        } else if (h.trim()) {
-          ignored.push(h.trim());
+    try {
+      const delimiter = raw.includes('\t') ? '\t' : raw.includes(';') ? ';' : '\t';
+      const matrix = parseDelimitedMatrix(raw, delimiter);
+      const mapped = mapMatrixToIncomingRows(matrix, 0);
+      setIncomingRows(mapped.rows);
+      if (mapped.detectedHeader && matrix[0]) {
+        const recognized: string[] = [];
+        const ignored: string[] = [];
+        for (const h of matrix[0]) {
+          const key = resolveColumnKeyFromHeader(h);
+          if (key) {
+            recognized.push(PLAN_COLUMN_MAP[key].label);
+          } else if (h.trim()) {
+            ignored.push(h.trim());
+          }
         }
+        setMatchedLabels(recognized);
+        setUnmatchedLabels(ignored);
+      } else {
+        const maxCols = Math.min(PLAN_COLUMNS.length, matrix[0]?.length ?? 0);
+        setMatchedLabels(PLAN_COLUMNS.slice(0, maxCols).map((c) => c.label));
+        setUnmatchedLabels([]);
       }
-      setMatchedLabels(recognized);
-      setUnmatchedLabels(ignored);
-    } else {
-      const maxCols = Math.min(PLAN_COLUMNS.length, matrix[0]?.length ?? 0);
-      setMatchedLabels(PLAN_COLUMNS.slice(0, maxCols).map((c) => c.label));
+      setSourceInfo(
+        `${mapped.rows.length} linha(s) detectada(s) · ${
+          mapped.detectedHeader ? 'cabeçalho identificado automaticamente' : 'mapeado pela sequência das 36 colunas'
+        }`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Erro ao interpretar os dados colados do Excel.';
+      setErrorMsg(msg);
+      setIncomingRows([]);
+      setMatchedLabels([]);
       setUnmatchedLabels([]);
+      setSourceInfo('');
+      reportAppError({
+        error: err,
+        categoryHint: 'excel_import_error',
+        operation: 'Interpretar dados colados do Excel (TSV)',
+        description: msg,
+        location: 'Importação Excel — Colar TSV (ImportPasteModal)',
+        componentOrFunction: 'handleParsePaste',
+      });
     }
-    setSourceInfo(
-      `${mapped.rows.length} linha(s) detectada(s) · ${
-        mapped.detectedHeader ? 'cabeçalho identificado automaticamente' : 'mapeado pela sequência das 36 colunas'
-      }`,
-    );
   }
 
   function handleEditPreviewCell(sourceRowIndex: number, key: PlanFieldKey, value: string) {

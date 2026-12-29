@@ -26,6 +26,7 @@ import type {
 import { formatIntegerWithThousandDots } from '../utils/planLogic';
 import { parseSapExcelFile } from '../utils/sapExcelParser';
 import { buildSapImportPreview, buildSapUpdateOperations } from '../utils/sapImportLogic';
+import { reportAppError } from '../services/errorMonitor';
 
 interface SapImportModalProps {
   existingRows: PlanRow[];
@@ -181,7 +182,17 @@ export function SapImportModal({
     if (!file) return;
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls')) {
-      setErrorMsg('Formato não suportado. Selecione um arquivo Excel (.xlsx ou .xls).');
+      const msg = 'Formato não suportado. Selecione um arquivo Excel (.xlsx ou .xls).';
+      setErrorMsg(msg);
+      reportAppError({
+        error: new Error(msg),
+        categoryHint: 'sap_import_error',
+        operation: 'Selecionar arquivo de relatório SAP PI',
+        description: msg,
+        location: 'Atualizar Realizado PI — SAP',
+        componentOrFunction: 'SapImportModal.handleAttachFile',
+        extraInfo: { arquivo: file.name },
+      });
       return;
     }
     setSelectedFile(file);
@@ -204,23 +215,49 @@ export function SapImportModal({
       setParsedWorkbook(parsed);
 
       if (parsed.missingRequiredHeaders.length > 0) {
-        setErrorMsg(
-          `Colunas obrigatórias ausentes no relatório SAP: ${parsed.missingRequiredHeaders.join(', ')}. Verifique os nomes dos cabeçalhos.`,
-        );
+        const msg = `Colunas obrigatórias ausentes no relatório SAP: ${parsed.missingRequiredHeaders.join(', ')}. Verifique os nomes dos cabeçalhos.`;
+        setErrorMsg(msg);
+        reportAppError({
+          error: new Error(msg),
+          categoryHint: 'sap_import_error',
+          operation: 'Validar cabeçalhos do relatório SAP PI',
+          description: msg,
+          location: 'Atualizar Realizado PI — SAP',
+          componentOrFunction: 'SapImportModal.handleProcessReport',
+          extraInfo: { arquivo: selectedFile.name, aba: parsed.sheetName },
+        });
         return;
       }
 
       if (parsed.rows.length === 0) {
-        setErrorMsg('Nenhuma linha de produção encontrada abaixo do cabeçalho neste arquivo.');
+        const msg = 'Nenhuma linha de produção encontrada abaixo do cabeçalho neste arquivo.';
+        setErrorMsg(msg);
+        reportAppError({
+          error: new Error(msg),
+          categoryHint: 'sap_import_error',
+          operation: 'Ler linhas do relatório SAP PI',
+          description: msg,
+          location: 'Atualizar Realizado PI — SAP',
+          componentOrFunction: 'SapImportModal.handleProcessReport',
+          extraInfo: { arquivo: selectedFile.name, aba: parsed.sheetName },
+        });
         return;
       }
 
       const generated = buildSapImportPreview(parsed.rows, existingRows, products);
       setPreview(generated);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Erro ao processar o relatório Excel do SAP.',
-      );
+      const msg = err instanceof Error ? err.message : 'Erro ao processar o relatório Excel do SAP.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sap_import_error',
+        operation: 'Processar relatório Excel SAP PI',
+        description: msg,
+        location: 'Atualizar Realizado PI — SAP',
+        componentOrFunction: 'SapImportModal.handleProcessReport',
+        extraInfo: { arquivo: selectedFile.name },
+      });
     } finally {
       setProcessing(false);
     }
@@ -229,9 +266,18 @@ export function SapImportModal({
   async function handleConfirm() {
     if (!preview || !selectedFile || readyOps.length === 0) return;
     if (readyOps.length > 490) {
-      setErrorMsg(
-        'Limite de 490 atualizações por importação atômica excedido. Divida o relatório SAP em arquivos menores.',
-      );
+      const msg =
+        'Limite de 490 atualizações por importação atômica excedido. Divida o relatório SAP em arquivos menores.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: new Error(msg),
+        categoryHint: 'sap_import_error',
+        operation: 'Confirmar atualização em lote SAP PI',
+        description: msg,
+        location: 'Atualizar Realizado PI — SAP',
+        componentOrFunction: 'SapImportModal.handleConfirm',
+        extraInfo: { arquivo: selectedFile.name, operacoes: readyOps.length },
+      });
       return;
     }
 
@@ -666,16 +712,48 @@ export function SapImportModal({
 
                                   {/* Volume realizado PI atual */}
                                   <td className="px-2.5 py-2 align-top font-mono tabular-nums text-slate-600 text-right whitespace-nowrap">
-                                    {item.matchedRowId || item.appOrdemPi ? formatVolumeCell(item.currentVolume) : '—'}
+                                    {item.mixedOrderDistribution ? (
+                                      <div className="space-y-0.5 text-[11px]">
+                                        <div className="text-[#7C3AED]">
+                                          <span className="font-sans text-[10px] mr-1">
+                                            Plan {item.mixedOrderDistribution.exportMarket}
+                                          </span>
+                                          {formatVolumeCell(item.mixedOrderDistribution.plannedExportDoses)}
+                                        </div>
+                                        <div className="text-[#7C3AED]">
+                                          <span className="font-sans text-[10px] mr-1">Plan BR</span>
+                                          {formatVolumeCell(item.mixedOrderDistribution.plannedNationalDoses)}
+                                        </div>
+                                      </div>
+                                    ) : item.matchedRowId || item.appOrdemPi ? (
+                                      formatVolumeCell(item.currentVolume)
+                                    ) : (
+                                      '—'
+                                    )}
                                   </td>
 
                                   {/* Novo volume realizado PI */}
                                   <td className="px-2.5 py-2 align-top font-mono tabular-nums font-semibold text-right whitespace-nowrap text-emerald-800">
-                                    {item.status === 'ready_to_update'
-                                      ? formatVolumeCell(item.newVolume)
-                                      : item.status === 'unchanged'
-                                        ? formatVolumeCell(item.currentVolume)
-                                        : '—'}
+                                    {item.mixedOrderDistribution ? (
+                                      <div className="space-y-0.5 text-[11px]">
+                                        <div className="text-[#7C3AED]">
+                                          <span className="font-sans text-[10px] font-medium mr-1">
+                                            {item.mixedOrderDistribution.exportMarket}
+                                          </span>
+                                          {formatVolumeCell(item.mixedOrderDistribution.newExportVolume)}
+                                        </div>
+                                        <div className="text-[#7C3AED]">
+                                          <span className="font-sans text-[10px] font-medium mr-1">BR</span>
+                                          {formatVolumeCell(item.mixedOrderDistribution.newNationalVolume)}
+                                        </div>
+                                      </div>
+                                    ) : item.status === 'ready_to_update' ? (
+                                      formatVolumeCell(item.newVolume)
+                                    ) : item.status === 'unchanged' ? (
+                                      formatVolumeCell(item.currentVolume)
+                                    ) : (
+                                      '—'
+                                    )}
                                   </td>
 
                                   {/* 3 Checks individually */}
@@ -685,8 +763,13 @@ export function SapImportModal({
                                       <CheckPill label="SKU" state={item.checks.sku} />
                                       <CheckPill label="Produto" state={item.checks.produto} />
                                     </div>
+                                    {item.mixedOrderDistribution && (
+                                      <div className="text-[10px] font-semibold text-[#7C3AED] mt-1">
+                                        Ordem Mista ({item.mixedOrderDistribution.exportMarket} + BR)
+                                      </div>
+                                    )}
                                     {item.matchedViaAlias && item.checks.produto === 'approved' && (
-                                      <div className="text-[10px] text-emerald-700 mt-1">
+                                      <div className="text-[10px] text-emerald-700 mt-0.5">
                                         Vínculo cadastrado
                                       </div>
                                     )}
@@ -694,14 +777,27 @@ export function SapImportModal({
 
                                   {/* Overall Result */}
                                   <td className="px-2.5 py-2 align-top min-w-[200px]">
-                                    <span
-                                      className={`inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded tracking-wide ${getToneBadgeClass(item.tone)}`}
-                                    >
-                                      {item.validationResult}
-                                    </span>
+                                    <div className="flex flex-wrap items-center gap-1">
+                                      <span
+                                        className={`inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded tracking-wide ${getToneBadgeClass(item.tone)}`}
+                                      >
+                                        {item.validationResult}
+                                      </span>
+                                      {item.mixedOrderDistribution && (
+                                        <span className="inline-block px-1.5 py-0.5 text-[10px] font-semibold rounded bg-violet-100 text-[#7C3AED]">
+                                          ORDEM MISTA
+                                        </span>
+                                      )}
+                                    </div>
                                     <div className="text-[11px] text-slate-600 mt-1 leading-snug">
                                       {item.statusMessage}
                                     </div>
+                                    {item.mixedOrderDistribution?.exceededPlannedTotal && (
+                                      <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-amber-900 bg-amber-50 border border-amber-300 rounded px-1.5 py-0.5">
+                                        <AlertTriangle className="w-3 h-3 text-amber-600 shrink-0" />
+                                        Excede volume total planejado
+                                      </div>
+                                    )}
                                     {item.shouldUpdateStatusPi && (
                                       <div className="mt-1 inline-flex items-center gap-1 text-[10px] font-medium text-amber-900 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5">
                                         Status PI: {item.currentStatusPi || '—'} → {item.newStatusPi}
@@ -894,7 +990,7 @@ export function SapImportModal({
                   : 'Nenhum registro aprovado para atualização.'}
               </span>
             ) : (
-              <span>Registros com divergência ou ordem mista permanecem pendentes e nunca são alterados automaticamente.</span>
+              <span>Ordens Mistas vinculadas distribuem prioridade Exportação → Nacional; divergências permanecem bloqueadas.</span>
             )}
           </div>
 

@@ -1,0 +1,818 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Plano PCP — Acompanhamento da Produção</title>
+  <style>
+    :root {
+      --bg: #f1f5f9;
+      --surface: #ffffff;
+      --navy: #0a2540;
+      --blue: #0070f3;
+      --dark-blue: #0f2c67;
+      --amber: #d97706;
+      --red: #dc2626;
+      --red-bg: #fee2e2;
+      --purple: #6d28d9;
+      --purple-bg: #ede9fe;
+      --green: #059669;
+      --green-bg: #d1fae5;
+      --text: #0f172a;
+      --muted: #64748b;
+      --border: #e2e8f0;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+      line-height: 1.4;
+    }
+
+    /* Top Nav */
+    .topbar {
+      background: linear-gradient(90deg, #071b33 0%, #0d325e 100%);
+      color: #fff;
+      padding: 0 24px;
+      height: 54px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+    .topbar-left { display: flex; align-items: center; gap: 24px; }
+    .brand { font-size: 18px; font-weight: 700; letter-spacing: -0.3px; }
+    .nav-links { display: flex; gap: 8px; }
+    .nav-btn {
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #cbd5e1;
+      text-decoration: none;
+      display: inline-flex;
+      align-items: center;
+    }
+    .nav-btn.active { background: var(--blue); color: #fff; }
+    .user-pill { font-size: 13px; color: #e2e8f0; }
+
+    .container { max-width: 1380px; margin: 0 auto; padding: 20px 24px 32px; }
+
+    /* Subheader */
+    .subheader {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .title-group { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .title-group h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.4px; }
+    .tag-info {
+      font-size: 11px;
+      font-weight: 600;
+      background: #fef3c7;
+      color: #92400e;
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+    .timestamp { font-size: 12px; color: var(--muted); }
+
+    .segmented {
+      display: inline-flex;
+      background: #e2e8f0;
+      padding: 3px;
+      border-radius: 10px;
+      gap: 2px;
+    }
+    .seg-btn {
+      border: none;
+      background: transparent;
+      padding: 7px 20px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: #475569;
+      cursor: pointer;
+      transition: all 0.15s;
+    }
+    .seg-btn.active {
+      background: var(--blue);
+      color: #fff;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.15);
+    }
+
+    /* Filters */
+    .filters {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(140px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .filter-box {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+    }
+    .filter-label { color: var(--muted); font-size: 12px; }
+    .filter-val { font-weight: 600; color: var(--text); }
+
+    /* KPI Row */
+    .kpis {
+      display: grid;
+      grid-template-columns: repeat(6, 1fr);
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .kpi {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 14px 16px;
+      position: relative;
+      overflow: hidden;
+      box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+    }
+    .kpi::before {
+      content: "";
+      position: absolute;
+      top: 0; left: 0; right: 0;
+      height: 3px;
+      background: var(--accent, var(--blue));
+    }
+    .kpi-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+    }
+    .kpi-title { font-size: 12px; font-weight: 600; color: var(--muted); }
+    .kpi-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent, var(--blue)); }
+    .kpi-value { font-size: 23px; font-weight: 700; letter-spacing: -0.5px; color: var(--text); }
+    .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 4px; display: flex; justify-content: space-between; gap: 6px; }
+    .progress-track {
+      height: 6px;
+      background: #e2e8f0;
+      border-radius: 999px;
+      overflow: hidden;
+      margin-top: 8px;
+    }
+    .progress-fill { height: 100%; background: var(--green); border-radius: 999px; }
+
+    /* Middle Grid */
+    .mid-grid {
+      display: grid;
+      grid-template-columns: 1.55fr 1fr;
+      gap: 16px;
+      margin-bottom: 16px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 18px 20px;
+      box-shadow: 0 1px 2px rgba(15,23,42,0.03);
+      display: flex;
+      flex-direction: column;
+    }
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      margin-bottom: 12px;
+    }
+    .card-title { font-size: 15px; font-weight: 700; color: var(--text); }
+    .mini-legend { display: flex; align-items: center; gap: 14px; font-size: 12px; color: var(--muted); }
+    .leg-item { display: inline-flex; align-items: center; gap: 6px; }
+    .swatch { width: 10px; height: 10px; border-radius: 3px; display: inline-block; }
+
+    /* Horizontal Bar Chart */
+    .prod-list { display: flex; flex-direction: column; gap: 14px; justify-content: center; flex: 1; }
+    .prod-row { display: grid; grid-template-columns: 88px 1fr; gap: 12px; align-items: center; }
+    .prod-name { font-size: 12.5px; font-weight: 600; color: #334155; text-align: right; }
+    .bars-stack { display: flex; flex-direction: column; gap: 5px; }
+    .bar-line { display: flex; align-items: center; gap: 8px; }
+    .bar { height: 12px; border-radius: 4px; transition: width 0.3s ease; }
+    .bar.plan { background: #1d8cf8; }
+    .bar.real { background: var(--dark-blue); }
+    .bar-num { font-size: 11.5px; font-weight: 600; color: #334155; white-space: nowrap; }
+    .pct-badge {
+      font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 6px;
+      background: #f1f5f9; color: #334155;
+    }
+    .pct-badge.over { background: var(--green-bg); color: var(--green); }
+
+    /* Bottom Grid */
+    .bot-grid {
+      display: grid;
+      grid-template-columns: 1.05fr 0.95fr 1.15fr;
+      gap: 16px;
+    }
+
+    /* Volume a Produzir + Reposições */
+    .mini-switch {
+      display: inline-flex;
+      background: #f1f5f9;
+      padding: 2px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+    }
+    .mini-sw-btn {
+      border: none;
+      background: transparent;
+      padding: 4px 10px;
+      font-size: 11.5px;
+      font-weight: 600;
+      color: var(--muted);
+      border-radius: 6px;
+      cursor: pointer;
+    }
+    .mini-sw-btn.active {
+      background: #fff;
+      color: var(--text);
+      box-shadow: 0 1px 2px rgba(0,0,0,0.08);
+    }
+    .vp-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+    .vp-list {
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      justify-content: center;
+      flex: 1;
+      padding: 4px 0;
+    }
+    .vp-row {
+      display: grid;
+      grid-template-columns: 102px 1fr auto;
+      align-items: center;
+      gap: 12px;
+    }
+    .vp-name {
+      font-size: 13px;
+      font-weight: 600;
+      color: #1e293b;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .vp-bar-track {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+    .vp-seg-base {
+      height: 18px;
+      background: linear-gradient(90deg, #f59e0b, #ea580c);
+      border-radius: 5px 0 0 5px;
+      transition: width 0.3s ease;
+    }
+    .vp-seg-base.only { border-radius: 5px; }
+    .vp-seg-rep {
+      height: 18px;
+      background: #ef4444;
+      border-radius: 0 5px 5px 0;
+      transition: width 0.3s ease;
+      min-width: 6px;
+    }
+    .vp-seg-rep.only { border-radius: 5px; }
+    .vp-num-col {
+      text-align: right;
+      line-height: 1.15;
+    }
+    .vp-val {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: #0f172a;
+      display: block;
+    }
+    .vp-rep-tag {
+      display: inline-block;
+      margin-top: 2px;
+      font-size: 10.5px;
+      font-weight: 700;
+      color: #b91c1c;
+      background: #fee2e2;
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+
+    /* Qualidade */
+    .qual-list { display: flex; flex-direction: column; gap: 10px; flex: 1; }
+    .qual-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 12px;
+      border-radius: 9px;
+      border: 1px solid var(--border);
+      background: #f8fafc;
+      font-size: 12.5px;
+      gap: 8px;
+    }
+    .qual-left { display: flex; flex-direction: column; gap: 2px; }
+    .qual-lote { font-weight: 700; color: var(--text); }
+    .qual-desc { font-size: 11.5px; color: var(--muted); }
+    .status-pill {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    .status-pill.rep { background: var(--red-bg); color: var(--red); }
+    .status-pill.imp { background: var(--purple-bg); color: var(--purple); }
+    .card-foot {
+      margin-top: 14px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      font-size: 11.5px;
+      color: var(--muted);
+      gap: 8px;
+    }
+    .link-action { color: var(--blue); font-weight: 600; text-decoration: none; font-size: 12.5px; }
+
+    /* Próximos 7 dias */
+    .badge-total {
+      background: #eff6ff;
+      color: #1d4ed8;
+      border: 1px solid #bfdbfe;
+      font-size: 12px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+    th {
+      text-align: left;
+      padding: 8px 10px;
+      background: #f8fafc;
+      color: var(--muted);
+      font-size: 11.5px;
+      font-weight: 600;
+      border-bottom: 1px solid var(--border);
+    }
+    td {
+      padding: 9px 10px;
+      border-bottom: 1px solid #f1f5f9;
+      color: #1e293b;
+    }
+    th.num, td.num { text-align: right; font-weight: 700; }
+    tfoot td {
+      background: #f8fafc;
+      font-weight: 700;
+      border-top: 1px solid var(--border);
+      border-bottom: none;
+    }
+
+    @media (max-width: 1150px) {
+      .kpis { grid-template-columns: repeat(3, 1fr); }
+      .mid-grid, .bot-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 720px) {
+      .filters, .kpis { grid-template-columns: repeat(2, 1fr); }
+    }
+  </style>
+</head>
+<body>
+
+  <header class="topbar">
+    <div class="topbar-left">
+      <div class="brand">Plano PCP</div>
+      <nav class="nav-links">
+        <a href="#" class="nav-btn">Gestão de Dados</a>
+        <a href="#" class="nav-btn active">Dashboard</a>
+      </nav>
+    </div>
+    <div class="user-pill">Vinicius Fernandes ▾</div>
+  </header>
+
+  <main class="container">
+    <section class="subheader">
+      <div class="title-group">
+        <h1>Acompanhamento da Produção</h1>
+        <span class="tag-info">ⓘ Dados ilustrativos</span>
+        <span class="timestamp" id="updated-at">Atualizado em 23/05/2026 às 14:30</span>
+      </div>
+      <div class="segmented" role="tablist">
+        <button class="seg-btn active" id="btn-pi" onclick="setMode('PI')">PI (Intermediário)</button>
+        <button class="seg-btn" id="btn-pa" onclick="setMode('PA')">PA (Acabado)</button>
+      </div>
+    </section>
+
+    <section class="filters">
+      <div class="filter-box"><span class="filter-label">Ano</span><span class="filter-val">2026 ▾</span></div>
+      <div class="filter-box"><span class="filter-label">Mês</span><span class="filter-val" id="f-mes">Maio ▾</span></div>
+      <div class="filter-box"><span class="filter-label">Semana</span><span class="filter-val">Todas ▾</span></div>
+      <div class="filter-box"><span class="filter-label">Produto</span><span class="filter-val">Todos ▾</span></div>
+      <div class="filter-box"><span class="filter-label">Mercado</span><span class="filter-val">Todos ▾</span></div>
+    </section>
+
+    <section class="kpis" id="kpis"></section>
+
+    <section class="mid-grid">
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Evolução da produção (Acumulado)</div>
+          <div class="mini-legend">
+            <span class="leg-item"><span class="swatch" style="background:#1d8cf8"></span>Planejado</span>
+            <span class="leg-item"><span class="swatch" style="background:#0f2c67"></span>Realizado</span>
+          </div>
+        </div>
+        <div id="line-chart-wrap"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Planejado × realizado por produto</div>
+          <div class="mini-legend">
+            <span class="leg-item"><span class="swatch" style="background:#1d8cf8"></span>Plan.</span>
+            <span class="leg-item"><span class="swatch" style="background:#0f2c67"></span>Real.</span>
+          </div>
+        </div>
+        <div class="prod-list" id="prod-bars"></div>
+      </div>
+    </section>
+
+    <section class="bot-grid">
+      <!-- Volume a Produzir com Reposições -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Volume a Produzir</div>
+          <div class="mini-switch">
+            <button class="mini-sw-btn active" id="sw-geral" onclick="setVpFilter('geral')">Geral</button>
+            <button class="mini-sw-btn" id="sw-rep" onclick="setVpFilter('rep')">Reposições</button>
+          </div>
+        </div>
+        <div class="vp-subbar">
+          <div class="mini-legend" id="vp-legend">
+            <span class="leg-item"><span class="swatch" style="background:#ea580c"></span>Saldo plano</span>
+            <span class="leg-item"><span class="swatch" style="background:#ef4444"></span>Reposição</span>
+          </div>
+          <strong id="vp-total-top" style="color:#0f172a"></strong>
+        </div>
+        <div class="vp-list" id="vp-list"></div>
+        <div class="card-foot" id="vp-foot"></div>
+      </div>
+
+      <!-- Qualidade -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Qualidade e impactos — Principais lotes</div>
+        </div>
+        <div class="qual-list" id="qual-list"></div>
+        <div class="card-foot">
+          <span id="qual-count"></span>
+          <a href="#" class="link-action">Ver todos os lotes →</a>
+        </div>
+      </div>
+
+      <!-- Próximos 7 dias -->
+      <div class="card">
+        <div class="card-header">
+          <div class="card-title">Próximos 7 dias</div>
+          <span class="badge-total" id="next7-badge"></span>
+        </div>
+        <div style="flex:1; overflow-x:auto;">
+          <table>
+            <thead id="next7-head"></thead>
+            <tbody id="next7-body"></tbody>
+            <tfoot id="next7-foot"></tfoot>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const fmt = (n) => n.toLocaleString('pt-BR');
+    let currentMode = 'PI';
+    let currentVpFilter = 'geral';
+
+    const DATA = {
+      PI: {
+        mes: 'Maio ▾',
+        updated: 'Atualizado em 23/05/2026 às 14:30',
+        planejado: 1248000,
+        demanda: 1056000,
+        realizado: 884820,
+        planCorte: 950000,
+        corteDia: '23 mai',
+        fimMes: '31 mai',
+        aderencia: '70,90%',
+        aderenciaPct: 70.9,
+        reprovados: 12000,
+        impactados: 28000,
+        produtos: [
+          { nome: 'Soja', plan: 576000, real: 392380, impRep: 12000, reposicao: 12000 },
+          { nome: 'Dual Force', plan: 384000, real: 293020, impRep: 18000, reposicao: 0 },
+          { nome: 'Premier', plan: 240000, real: 149760, impRep: 10000, reposicao: 0 },
+          { nome: 'Premier PY', plan: 48000, real: 49660, impRep: 0, reposicao: 0 }
+        ],
+        qualidade: [
+          { lote: 'L2605-08 • Masterfix L Soja', desc: 'Desvio de pureza • Gerou reposição', val: '12.000 doses', tipo: 'rep', label: 'Reprovado' },
+          { lote: 'L2605-11 • Dual Force', desc: 'Aguardando reteste de CQ', val: '18.000 doses', tipo: 'imp', label: 'Impactado' },
+          { lote: 'L2605-14 • Premier', desc: 'Ajuste de parâmetro BIO-09', val: '10.000 doses', tipo: 'imp', label: 'Impactado' }
+        ],
+        next7Label: 'a produzir',
+        next7Cols: ['Data', 'Produto', 'Biorreator', 'Volume (doses)'],
+        next7Rows: [
+          ['24/05', 'Masterfix L Premier', 'BIO-11 (5000L)', 48000],
+          ['25/05', 'Masterfix L Dual Force', 'BIO-13 (5000L)', 72000],
+          ['26/05', 'Masterfix L Soja', 'BIO-14 (5000L)', 96000]
+        ]
+      },
+      PA: {
+        mes: 'Outubro ▾',
+        updated: 'Atualizado em 26/10/2026 às 16:00',
+        planejado: 1710900,
+        demanda: 1661740,
+        realizado: 1640760,
+        planCorte: 1520000,
+        corteDia: '26 out',
+        fimMes: '31 out',
+        aderencia: '95,90%',
+        aderenciaPct: 95.9,
+        reprovados: 4500,
+        impactados: 15200,
+        produtos: [
+          { nome: 'Soja', plan: 634000, real: 510000, impRep: 4500, reposicao: 4500 },
+          { nome: 'Premier', plan: 482440, real: 518400, impRep: 0, reposicao: 0 },
+          { nome: 'Dual Force', plan: 472000, real: 489900, impRep: 0, reposicao: 0 },
+          { nome: 'Premier EU', plan: 122460, real: 122460, impRep: 15200, reposicao: 0 }
+        ],
+        qualidade: [
+          { lote: 'L2610-03 • Masterfix L Soja', desc: 'Falha de rotulagem • Gerou reposição', val: '4.500 doses', tipo: 'rep', label: 'Reprovado' },
+          { lote: 'L2610-09 • Premier EU', desc: 'Conferência documental exportação', val: '15.200 doses', tipo: 'imp', label: 'Impactado' }
+        ],
+        next7Label: 'a liberar',
+        next7Cols: ['Data prev.', 'Produto', 'Lote / Status', 'Vol. liberar (doses)'],
+        next7Rows: [
+          ['27/10', 'Masterfix L Soja', 'L2610-12 • Em envase', 64000],
+          ['28/10', 'Masterfix L Soja', 'L2610-15 • Aguard. CQ', 60000],
+          ['29/10', 'Masterfix L Premier', 'L2610-18 • Liberação', 42000]
+        ]
+      }
+    };
+
+    function renderLineSVG(d) {
+      const maxVal = Math.max(d.planejado, d.realizado) * 1.12;
+      const w = 680, h = 230, padL = 58, padR = 24, padT = 24, padB = 34;
+      const cw = w - padL - padR;
+      const ch = h - padT - padB;
+
+      const xCorte = padL + cw * 0.74;
+      const xFim = padL + cw;
+      const y0 = padT + ch;
+      const yPlanCorte = y0 - (d.planCorte / maxVal) * ch;
+      const yRealCorte = y0 - (d.realizado / maxVal) * ch;
+      const yPlanFim = y0 - (d.planejado / maxVal) * ch;
+
+      return `
+        <svg viewBox="0 0 ${w} ${h}" style="width:100%; height:auto; display:block;">
+          ${[0, 0.25, 0.5, 0.75, 1].map(f => {
+            const y = y0 - ch * f;
+            const val = Math.round((maxVal * f) / 1000) * 1000;
+            return `
+              <line x1="${padL}" y1="${y}" x2="${xFim}" y2="${y}" stroke="#e2e8f0" stroke-dasharray="3 3"/>
+              <text x="${padL - 8}" y="${y + 4}" text-anchor="end" font-size="10.5" fill="#64748b">${fmt(val)}</text>
+            `;
+          }).join('')}
+
+          <line x1="${xCorte}" y1="${padT}" x2="${xCorte}" y2="${y0}" stroke="#94a3b8" stroke-dasharray="4 4"/>
+          <rect x="${xCorte - 26}" y="2" width="52" height="18" rx="5" fill="#e2e8f0"/>
+          <text x="${xCorte}" y="14" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e293b">${d.corteDia}</text>
+
+          <polyline fill="none" stroke="#1d8cf8" stroke-width="2.5"
+            points="${padL},${y0} ${xCorte},${yPlanCorte} ${xFim},${yPlanFim}"/>
+          <polyline fill="none" stroke="#0f2c67" stroke-width="3"
+            points="${padL},${y0} ${xCorte},${yRealCorte}"/>
+
+          <circle cx="${xCorte}" cy="${yPlanCorte}" r="4.5" fill="#1d8cf8" stroke="#fff" stroke-width="1.5"/>
+          <circle cx="${xCorte}" cy="${yRealCorte}" r="5" fill="#0f2c67" stroke="#fff" stroke-width="1.5"/>
+          <circle cx="${xFim}" cy="${yPlanFim}" r="4.5" fill="#1d8cf8" stroke="#fff" stroke-width="1.5"/>
+
+          <rect x="${xCorte - 96}" y="${yPlanCorte - 26}" width="90" height="20" rx="5" fill="#eff6ff" stroke="#bfdbfe"/>
+          <text x="${xCorte - 51}" y="${yPlanCorte - 12}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1d4ed8">Plan: ${fmt(d.planCorte)}</text>
+
+          <rect x="${xCorte + 8}" y="${yRealCorte - 10}" width="94" height="20" rx="5" fill="#0f2c67"/>
+          <text x="${xCorte + 55}" y="${yRealCorte + 4}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fff">Real: ${fmt(d.realizado)}</text>
+
+          <rect x="${xFim - 78}" y="${yPlanFim - 26}" width="78" height="20" rx="5" fill="#1d8cf8"/>
+          <text x="${xFim - 39}" y="${yPlanFim - 12}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#fff">${fmt(d.planejado)}</text>
+
+          <text x="${padL}" y="${h - 10}" font-size="10.5" fill="#64748b">01</text>
+          <text x="${padL + cw * 0.25}" y="${h - 10}" text-anchor="middle" font-size="10.5" fill="#64748b">08</text>
+          <text x="${padL + cw * 0.50}" y="${h - 10}" text-anchor="middle" font-size="10.5" fill="#64748b">15</text>
+          <text x="${xCorte}" y="${h - 10}" text-anchor="middle" font-size="10.5" font-weight="700" fill="#0f172a">${d.corteDia}</text>
+          <text x="${xFim}" y="${h - 10}" text-anchor="end" font-size="10.5" fill="#64748b">${d.fimMes}</text>
+        </svg>
+      `;
+    }
+
+    function renderVolumeProduzir() {
+      const d = DATA[currentMode];
+      const itens = d.produtos.map(p => {
+        const base = Math.max(0, p.plan - p.real - p.impRep);
+        const rep = p.reposicao || 0;
+        return { nome: p.nome, base, rep, total: base + rep };
+      });
+
+      document.getElementById('sw-geral').classList.toggle('active', currentVpFilter === 'geral');
+      document.getElementById('sw-rep').classList.toggle('active', currentVpFilter === 'rep');
+
+      if (currentVpFilter === 'rep') {
+        const apenasRep = itens.filter(i => i.rep > 0).sort((a, b) => b.rep - a.rep);
+        const totalRep = apenasRep.reduce((s, i) => s + i.rep, 0);
+        const maxRep = Math.max(...apenasRep.map(i => i.rep), 1);
+
+        document.getElementById('vp-legend').innerHTML = `
+          <span class="leg-item"><span class="swatch" style="background:#ef4444"></span>Somente reposições</span>
+        `;
+        document.getElementById('vp-total-top').textContent = `Total: ${fmt(totalRep)} doses`;
+        document.getElementById('vp-list').innerHTML = apenasRep.length
+          ? apenasRep.map(i => `
+              <div class="vp-row">
+                <span class="vp-name">${i.nome}</span>
+                <div class="vp-bar-track">
+                  <div class="vp-seg-rep only" style="width:${(i.rep / maxRep) * 100}%"></div>
+                </div>
+                <div class="vp-num-col">
+                  <span class="vp-val">${fmt(i.rep)}</span>
+                </div>
+              </div>
+            `).join('')
+          : `<div style="font-size:13px;color:var(--muted);text-align:center;padding:24px 0;">Nenhuma reposição pendente no período.</div>`;
+        document.getElementById('vp-foot').innerHTML = `<span>Doses adicionais para reposição de perdas/reprovas</span>`;
+      } else {
+        const pendentes = itens.filter(i => i.total > 0).sort((a, b) => b.total - a.total);
+        const totalGeral = pendentes.reduce((s, i) => s + i.total, 0);
+        const totalRep = pendentes.reduce((s, i) => s + i.rep, 0);
+        const totalBase = totalGeral - totalRep;
+        const maxTotal = Math.max(...pendentes.map(i => i.total), 1);
+
+        document.getElementById('vp-legend').innerHTML = `
+          <span class="leg-item"><span class="swatch" style="background:#ea580c"></span>Saldo plano</span>
+          <span class="leg-item"><span class="swatch" style="background:#ef4444"></span>Reposição</span>
+        `;
+        document.getElementById('vp-total-top').textContent = `Total: ${fmt(totalGeral)} doses`;
+        document.getElementById('vp-list').innerHTML = pendentes.map(i => {
+          const wBase = (i.base / maxTotal) * 100;
+          const wRep = (i.rep / maxTotal) * 100;
+          return `
+            <div class="vp-row">
+              <span class="vp-name">${i.nome}</span>
+              <div class="vp-bar-track">
+                ${i.base > 0 ? `<div class="vp-seg-base ${i.rep === 0 ? 'only' : ''}" style="width:${wBase}%"></div>` : ''}
+                ${i.rep > 0 ? `<div class="vp-seg-rep ${i.base === 0 ? 'only' : ''}" style="width:${wRep}%"></div>` : ''}
+              </div>
+              <div class="vp-num-col">
+                <span class="vp-val">${fmt(i.total)}</span>
+                ${i.rep > 0 ? `<span class="vp-rep-tag">+${fmt(i.rep)} rep.</span>` : ''}
+              </div>
+            </div>
+          `;
+        }).join('');
+        document.getElementById('vp-foot').innerHTML = `
+          <span>(Plan − Real − Imp/Rep): <strong>${fmt(totalBase)}</strong></span>
+          <span>Reposições: <strong style="color:#b91c1c">${fmt(totalRep)}</strong></span>
+        `;
+      }
+    }
+
+    function setVpFilter(f) {
+      currentVpFilter = f;
+      renderVolumeProduzir();
+    }
+
+    function setMode(mode) {
+      currentMode = mode;
+      document.getElementById('btn-pi').classList.toggle('active', mode === 'PI');
+      document.getElementById('btn-pa').classList.toggle('active', mode === 'PA');
+
+      const d = DATA[mode];
+      document.getElementById('f-mes').textContent = d.mes;
+      document.getElementById('updated-at').textContent = d.updated;
+
+      const totalBase = d.produtos.reduce((s, p) => s + Math.max(0, p.plan - p.real - p.impRep), 0);
+      const totalRep = d.produtos.reduce((s, p) => s + (p.reposicao || 0), 0);
+      const totalVolProduzir = totalBase + totalRep;
+
+      // 1. KPIs
+      document.getElementById('kpis').innerHTML = `
+        <div class="kpi" style="--accent:#1d8cf8">
+          <div class="kpi-head"><span class="kpi-title">Planejado</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${fmt(d.planejado)}</div>
+          <div class="kpi-sub"><span>doses</span><span>Demanda: ${fmt(d.demanda)}</span></div>
+        </div>
+        <div class="kpi" style="--accent:#0f2c67">
+          <div class="kpi-head"><span class="kpi-title">Realizado</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${fmt(d.realizado)}</div>
+          <div class="kpi-sub"><span>doses</span><span>Até ${d.corteDia}</span></div>
+        </div>
+        <div class="kpi" style="--accent:#d97706">
+          <div class="kpi-head"><span class="kpi-title">Volume a produzir</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${fmt(totalVolProduzir)}</div>
+          <div class="kpi-sub"><span>doses</span><span style="color:#b91c1c;font-weight:600">Inclui ${fmt(totalRep)} rep.</span></div>
+        </div>
+        <div class="kpi" style="--accent:#059669">
+          <div class="kpi-head"><span class="kpi-title">Aderência ao plano</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${d.aderencia}</div>
+          <div class="progress-track"><div class="progress-fill" style="width:${d.aderenciaPct}%"></div></div>
+        </div>
+        <div class="kpi" style="--accent:#dc2626">
+          <div class="kpi-head"><span class="kpi-title">Reprovados</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${fmt(d.reprovados)}</div>
+          <div class="kpi-sub"><span>doses</span><span>${((d.reprovados/d.planejado)*100).toFixed(2).replace('.',',')}% do plano</span></div>
+        </div>
+        <div class="kpi" style="--accent:#6d28d9">
+          <div class="kpi-head"><span class="kpi-title">Impactados</span><span class="kpi-dot"></span></div>
+          <div class="kpi-value">${fmt(d.impactados)}</div>
+          <div class="kpi-sub"><span>doses</span><span>Em análise CQ</span></div>
+        </div>
+      `;
+
+      // 2. Gráfico de linha
+      document.getElementById('line-chart-wrap').innerHTML = renderLineSVG(d);
+
+      // 3. Barras por produto com %
+      const maxProd = Math.max(...d.produtos.map(p => Math.max(p.plan, p.real)));
+      document.getElementById('prod-bars').innerHTML = d.produtos.map(p => {
+        const pct = ((p.real / p.plan) * 100).toFixed(1).replace('.', ',');
+        const isOver = p.real >= p.plan;
+        return `
+          <div class="prod-row">
+            <div class="prod-name">${p.nome}</div>
+            <div class="bars-stack">
+              <div class="bar-line">
+                <div class="bar plan" style="width:${(p.plan/maxProd)*68}%"></div>
+                <span class="bar-num">${fmt(p.plan)}</span>
+              </div>
+              <div class="bar-line">
+                <div class="bar real" style="width:${(p.real/maxProd)*68}%"></div>
+                <span class="bar-num">${fmt(p.real)}</span>
+                <span class="pct-badge ${isOver ? 'over' : ''}">${pct}%</span>
+              </div>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      // 4. Volume a Produzir (com Reposições)
+      renderVolumeProduzir();
+
+      // 5. Qualidade
+      document.getElementById('qual-list').innerHTML = d.qualidade.map(q => `
+        <div class="qual-row">
+          <div class="qual-left">
+            <span class="qual-lote">${q.lote}</span>
+            <span class="qual-desc">${q.desc} • <strong>${q.val}</strong></span>
+          </div>
+          <span class="status-pill ${q.tipo}">${q.label}</span>
+        </div>
+      `).join('');
+      document.getElementById('qual-count').textContent = `${d.qualidade.length} lotes no período`;
+
+      // 6. Próximos 7 dias
+      const total7 = d.next7Rows.reduce((s, r) => s + r[3], 0);
+      document.getElementById('next7-badge').textContent = `Total ${d.next7Label}: ${fmt(total7)} doses`;
+      document.getElementById('next7-head').innerHTML = `<tr>${d.next7Cols.map((c, i) => `<th class="${i===3?'num':''}">${c}</th>`).join('')}</tr>`;
+      document.getElementById('next7-body').innerHTML = d.next7Rows.map(r => `
+        <tr>
+          <td>${r[0]}</td>
+          <td>${r[1]}</td>
+          <td>${r[2]}</td>
+          <td class="num">${fmt(r[3])}</td>
+        </tr>
+      `).join('');
+      document.getElementById('next7-foot').innerHTML = `
+        <tr>
+          <td colspan="3">Total previsto (7 dias)</td>
+          <td class="num">${fmt(total7)}</td>
+        </tr>
+      `;
+    }
+
+    setMode('PI');
+  </script>
+</body>
+</html>

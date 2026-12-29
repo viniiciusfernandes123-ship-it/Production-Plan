@@ -25,6 +25,7 @@ import type {
 import { formatDateForDisplay, formatIntegerWithThousandDots } from '../utils/planLogic';
 import { parseSapPaExcelFile } from '../utils/sapPaExcelParser';
 import { buildSapPaImportPreview, buildSapPaUpdateOperations } from '../utils/sapPaImportLogic';
+import { reportAppError } from '../services/errorMonitor';
 
 interface SapPaImportModalProps {
   existingRows: PlanRow[];
@@ -182,7 +183,17 @@ export function SapPaImportModal({
     if (!file) return;
     const lower = file.name.toLowerCase();
     if (!lower.endsWith('.xlsx') && !lower.endsWith('.xls')) {
-      setErrorMsg('Formato não suportado. Selecione um arquivo Excel (.xlsx ou .xls).');
+      const msg = 'Formato não suportado. Selecione um arquivo Excel (.xlsx ou .xls).';
+      setErrorMsg(msg);
+      reportAppError({
+        error: new Error(msg),
+        categoryHint: 'sap_import_error',
+        operation: 'Selecionar arquivo de relatório SAP PA',
+        description: msg,
+        location: 'Atualizar Realizado PA — SAP',
+        componentOrFunction: 'SapPaImportModal.handleAttachFile',
+        extraInfo: { arquivo: file.name },
+      });
       return;
     }
     setSelectedFile(file);
@@ -205,23 +216,50 @@ export function SapPaImportModal({
       setParsedWorkbook(parsed);
 
       if (parsed.missingRequiredHeaders.length > 0) {
-        setErrorMsg(
-          `Colunas obrigatórias ausentes no relatório SAP de PA: ${parsed.missingRequiredHeaders.join(', ')}. Verifique os cabeçalhos do arquivo.`,
-        );
+        const msg = `Colunas obrigatórias ausentes no relatório SAP de PA: ${parsed.missingRequiredHeaders.join(', ')}. Verifique os cabeçalhos do arquivo.`;
+        setErrorMsg(msg);
+        reportAppError({
+          error: new Error(msg),
+          categoryHint: 'sap_import_error',
+          operation: 'Validar cabeçalhos do relatório SAP PA',
+          description: msg,
+          location: 'Atualizar Realizado PA — SAP',
+          componentOrFunction: 'SapPaImportModal.handleProcessReport',
+          extraInfo: { arquivo: selectedFile.name, aba: parsed.sheetName },
+        });
         return;
       }
 
       if (parsed.rows.length === 0) {
-        setErrorMsg('Nenhuma ordem de PA encontrada abaixo do cabeçalho neste arquivo.');
+        const msg = 'Nenhuma ordem de PA encontrada abaixo do cabeçalho neste arquivo.';
+        setErrorMsg(msg);
+        reportAppError({
+          error: new Error(msg),
+          categoryHint: 'sap_import_error',
+          operation: 'Ler linhas do relatório SAP PA',
+          description: msg,
+          location: 'Atualizar Realizado PA — SAP',
+          componentOrFunction: 'SapPaImportModal.handleProcessReport',
+          extraInfo: { arquivo: selectedFile.name, aba: parsed.sheetName },
+        });
         return;
       }
 
       const generated = buildSapPaImportPreview(parsed.rows, existingRows, products);
       setPreview(generated);
     } catch (err) {
-      setErrorMsg(
-        err instanceof Error ? err.message : 'Erro ao processar o relatório Excel do SAP de PA.',
-      );
+      const msg =
+        err instanceof Error ? err.message : 'Erro ao processar o relatório Excel do SAP de PA.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: err,
+        categoryHint: 'sap_import_error',
+        operation: 'Processar relatório Excel SAP PA',
+        description: msg,
+        location: 'Atualizar Realizado PA — SAP',
+        componentOrFunction: 'SapPaImportModal.handleProcessReport',
+        extraInfo: { arquivo: selectedFile.name },
+      });
     } finally {
       setProcessing(false);
     }
@@ -230,9 +268,18 @@ export function SapPaImportModal({
   async function handleConfirm() {
     if (!preview || !selectedFile || readyOps.length === 0) return;
     if (readyOps.length > 490) {
-      setErrorMsg(
-        'Limite de 490 atualizações por operação atômica excedido. Divida o relatório SAP em arquivos menores.',
-      );
+      const msg =
+        'Limite de 490 atualizações por operação atômica excedido. Divida o relatório SAP em arquivos menores.';
+      setErrorMsg(msg);
+      reportAppError({
+        error: new Error(msg),
+        categoryHint: 'sap_import_error',
+        operation: 'Confirmar atualização em lote SAP PA',
+        description: msg,
+        location: 'Atualizar Realizado PA — SAP',
+        componentOrFunction: 'SapPaImportModal.handleConfirm',
+        extraInfo: { arquivo: selectedFile.name, operacoes: readyOps.length },
+      });
       return;
     }
 

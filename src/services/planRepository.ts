@@ -21,13 +21,16 @@ import {
   PLAN_COLUMNS,
   PLAN_COLUMN_KEYS,
   PRODUCT_CATALOG,
+  type MixedOrderDestination,
+  type MixedOrderMarket,
   type PlanFieldKey,
   type PlanRow,
   type PlanRowFields,
+  type PlanRowUpdatePatch,
   type ProductCatalogEntry,
   type ProductSkuPaVariant,
 } from '../types/plan';
-import { db, handleFirestoreError, OperationType } from '../lib/firebase';
+import { auth, db, handleFirestoreError, OperationType } from '../lib/firebase';
 import { extractFields, normalizeCellString } from '../utils/planLogic';
 import {
   detectRowEditConflict,
@@ -834,32 +837,106 @@ const WORKSPACE_PRODUCTS_COL = 'workspaceProducts';
 const WORKSPACE_SAP_PI_COL = 'workspaceSapImports';
 const WORKSPACE_SAP_PA_COL = 'workspaceSapPaImports';
 
+function resolveCanonicalUserEmail(userEmail: string): string {
+  const liveEmail = auth.currentUser?.email ?? '';
+  return (liveEmail || userEmail || '').trim().toLowerCase().slice(0, 100);
+}
+
+/**
+ * Fila FIFO para gravações em `workspacePlanRows`:
+ * garante que criação de Ordens Mistas, edições consecutivas de células PI/PA
+ * e atualizações em lote nunca disputem a mesma transação simultaneamente.
+ */
+let workspaceWriteQueueTail: Promise<void> = Promise.resolve();
+
+function enqueueWorkspaceWrite<T>(task: () => Promise<T>): Promise<T> {
+  const run = workspaceWriteQueueTail.then(task, task);
+  workspaceWriteQueueTail = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function collectPatchFieldNames(patch: PlanRowUpdatePatch, rowOrder?: number): string[] {
+  const keys = Object.keys(patch).filter(
+    (k) => (patch as Record<string, unknown>)[k] !== undefined,
+  );
+  if (rowOrder !== undefined) keys.push('rowOrder');
+  return keys;
+}
+
+function sanitizeMixedOrderGroupId(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim().slice(0, 128);
+  return /^[a-zA-Z0-9_-]*$/.test(trimmed) ? trimmed : '';
+}
+
+function sanitizeMixedOrderDestination(raw: unknown): MixedOrderDestination | '' {
+  return raw === 'exportacao' || raw === 'nacional' ? raw : '';
+}
+
+function sanitizeMixedOrderMarket(raw: unknown): MixedOrderMarket | '' {
+  return raw === 'PY' || raw === 'EU' || raw === 'BR' ? raw : '';
+}
+
+function sanitizeMixedOrderTotalPiDoses(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw.trim().slice(0, 64);
+}
+
 function buildWorkspaceCreatePayload(uid: string, userEmail: string, row: PlanRow) {
   const fields = extractFields(row);
-  return {
+  const groupId = sanitizeMixedOrderGroupId(row.mixedOrderGroupId);
+  const destination = sanitizeMixedOrderDestination(row.mixedOrderDestination);
+  const market = sanitizeMixedOrderMarket(row.mixedOrderMarket);
+  const totalPiDoses = sanitizeMixedOrderTotalPiDoses(row.mixedOrderTotalPiDoses);
+
+  const payload: Record<string, unknown> = {
     workspaceId: WORKSPACE_ID,
     ownerId: uid,
-    updatedByEmail: userEmail.trim().toLowerCase().slice(0, 100),
+    updatedByEmail: resolveCanonicalUserEmail(userEmail),
     rowOrder: Math.max(0, Math.min(10000000, Math.round(row.rowOrder))),
     ...fields,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+
+  if (groupId) {
+    payload.mixedOrderGroupId = groupId;
+    payload.mixedOrderDestination = destination;
+    payload.mixedOrderMarket = market;
+    payload.mixedOrderTotalPiDoses = totalPiDoses;
+  }
+
+  return payload;
 }
 
 function buildWorkspaceUpdatePayload(
   userEmail: string,
-  patch: Partial<PlanRowFields>,
+  patch: PlanRowUpdatePatch,
   rowOrder?: number,
 ) {
   const payload: Record<string, unknown> = {
-    updatedByEmail: userEmail.trim().toLowerCase().slice(0, 100),
+    updatedByEmail: resolveCanonicalUserEmail(userEmail),
     updatedAt: serverTimestamp(),
   };
   for (const key of PLAN_COLUMN_KEYS) {
     if (patch[key] !== undefined) {
       payload[key] = normalizeCellString(patch[key], key);
     }
+  }
+  if (patch.mixedOrderGroupId !== undefined) {
+    payload.mixedOrderGroupId = sanitizeMixedOrderGroupId(patch.mixedOrderGroupId);
+  }
+  if (patch.mixedOrderDestination !== undefined) {
+    payload.mixedOrderDestination = sanitizeMixedOrderDestination(patch.mixedOrderDestination);
+  }
+  if (patch.mixedOrderMarket !== undefined) {
+    payload.mixedOrderMarket = sanitizeMixedOrderMarket(patch.mixedOrderMarket);
+  }
+  if (patch.mixedOrderTotalPiDoses !== undefined) {
+    payload.mixedOrderTotalPiDoses = sanitizeMixedOrderTotalPiDoses(patch.mixedOrderTotalPiDoses);
   }
   if (rowOrder !== undefined) {
     payload.rowOrder = Math.max(0, Math.min(10000000, Math.round(rowOrder)));
@@ -884,10 +961,23 @@ function mapWorkspaceRowDoc(id: string, data: Record<string, unknown>): PlanRow 
   }
   const createdAtTs = data.createdAt as Timestamp | undefined;
   const updatedAtTs = data.updatedAt as Timestamp | undefined;
+  const mixedOrderGroupId = sanitizeMixedOrderGroupId(data.mixedOrderGroupId);
+  const mixedOrderDestination = sanitizeMixedOrderDestination(data.mixedOrderDestination);
+  const mixedOrderMarket = sanitizeMixedOrderMarket(data.mixedOrderMarket);
+  const mixedOrderTotalPiDoses = sanitizeMixedOrderTotalPiDoses(data.mixedOrderTotalPiDoses);
+
   return {
     id,
     rowOrder: typeof data.rowOrder === 'number' ? data.rowOrder : 0,
     ...fields,
+    ...(mixedOrderGroupId
+      ? {
+          mixedOrderGroupId,
+          mixedOrderDestination,
+          mixedOrderMarket,
+          mixedOrderTotalPiDoses,
+        }
+      : {}),
     createdAtMs: createdAtTs?.toMillis?.() ?? 0,
     updatedAtMs: updatedAtTs?.toMillis?.() ?? 0,
     updatedByEmail: typeof data.updatedByEmail === 'string' ? data.updatedByEmail : '',
@@ -977,28 +1067,71 @@ export async function createWorkspaceRow(
   userEmail: string,
   row: PlanRow,
 ): Promise<void> {
-  const docPath = `${WORKSPACE_PLAN_COL}/${row.id}`;
-  try {
-    await setDoc(doc(db, WORKSPACE_PLAN_COL, row.id), buildWorkspaceCreatePayload(uid, userEmail, row));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, docPath);
-  }
+  return enqueueWorkspaceWrite(async () => {
+    const docPath = `${WORKSPACE_PLAN_COL}/${row.id}`;
+    try {
+      await setDoc(doc(db, WORKSPACE_PLAN_COL, row.id), buildWorkspaceCreatePayload(uid, userEmail, row));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.CREATE, docPath, {
+        rowIds: [row.id],
+        fields: row.mixedOrderGroupId ? ['mixedOrderGroupId'] : [],
+      });
+    }
+  });
 }
 
 export async function updateWorkspaceRowFields(
   userEmail: string,
   rowId: string,
-  patch: Partial<PlanRowFields>,
+  patch: PlanRowUpdatePatch,
   rowOrder?: number,
 ): Promise<void> {
-  const docPath = `${WORKSPACE_PLAN_COL}/${rowId}`;
-  try {
-    await updateDoc(
-      doc(db, WORKSPACE_PLAN_COL, rowId),
-      buildWorkspaceUpdatePayload(userEmail, patch, rowOrder),
-    );
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+  return enqueueWorkspaceWrite(async () => {
+    const docPath = `${WORKSPACE_PLAN_COL}/${rowId}`;
+    try {
+      await updateDoc(
+        doc(db, WORKSPACE_PLAN_COL, rowId),
+        buildWorkspaceUpdatePayload(userEmail, patch, rowOrder),
+      );
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath, {
+        rowIds: [rowId],
+        fields: collectPatchFieldNames(patch, rowOrder),
+      });
+    }
+  });
+}
+
+function isTransientVersionConflictError(error: unknown): boolean {
+  const code =
+    typeof error === 'object' && error !== null && 'code' in error && typeof (error as { code?: unknown }).code === 'string'
+      ? (error as { code: string }).code.toLowerCase()
+      : '';
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  const combined = `${code} ${msg}`;
+  return (
+    combined.includes('aborted') ||
+    combined.includes('failed-precondition') ||
+    combined.includes('currentdocument')
+  );
+}
+
+async function runWithVersionConflictRetry<T>(task: () => Promise<T>, maxRetries = 1): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await task();
+    } catch (error) {
+      if (error instanceof RowConflictError) {
+        throw error;
+      }
+      if (attempt < maxRetries && isTransientVersionConflictError(error)) {
+        attempt += 1;
+        await new Promise((resolve) => setTimeout(resolve, 140 * attempt));
+        continue;
+      }
+      throw error;
+    }
   }
 }
 
@@ -1011,54 +1144,175 @@ export async function updateWorkspaceRowFields(
 export async function updateWorkspaceRowWithConflictCheck(params: {
   userEmail: string;
   rowId: string;
-  patch: Partial<PlanRowFields>;
+  patch: PlanRowUpdatePatch;
   baseFields: Partial<PlanRowFields>;
   expectedUpdatedAtMs?: number;
   forceOverwrite?: boolean;
   rowOrder?: number;
 }): Promise<void> {
-  const docPath = `${WORKSPACE_PLAN_COL}/${params.rowId}`;
-  const ref = doc(db, WORKSPACE_PLAN_COL, params.rowId);
-  try {
-    await runTransaction(db, async (tx) => {
-      const snap = await tx.get(ref);
-      const serverRow = snap.exists()
-        ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
-        : null;
+  return enqueueWorkspaceWrite(async () => {
+    const docPath = `${WORKSPACE_PLAN_COL}/${params.rowId}`;
+    const ref = doc(db, WORKSPACE_PLAN_COL, params.rowId);
+    const canonicalEmail = resolveCanonicalUserEmail(params.userEmail);
+    try {
+      await runWithVersionConflictRetry(() =>
+        runTransaction(db, async (tx) => {
+          const snap = await tx.get(ref);
+          const serverRow = snap.exists()
+            ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
+            : null;
 
-      if (!params.forceOverwrite) {
-        const conflict = detectRowEditConflict({
-          rowId: params.rowId,
-          editorEmail: params.userEmail,
-          expectedUpdatedAtMs: params.expectedUpdatedAtMs,
-          baseFields: params.baseFields,
-          attemptedPatch: params.patch,
-          serverRow,
-        });
-        if (conflict) {
-          throw new RowConflictError(conflict);
-        }
-      } else if (!serverRow) {
-        throw new RowConflictError({
-          reason: 'deleted',
-          rowId: params.rowId,
-          rowLabel: params.rowId,
-          serverUpdatedByEmail: '',
-          serverUpdatedAtMs: Date.now(),
-          conflictFields: [],
-          attemptedPatch: params.patch,
-          serverRow: null,
-        });
+          if (!params.forceOverwrite) {
+            const conflict = detectRowEditConflict({
+              rowId: params.rowId,
+              editorEmail: canonicalEmail,
+              expectedUpdatedAtMs: params.expectedUpdatedAtMs,
+              baseFields: params.baseFields,
+              attemptedPatch: params.patch,
+              serverRow,
+            });
+            if (conflict) {
+              throw new RowConflictError(conflict);
+            }
+          } else if (!serverRow) {
+            throw new RowConflictError({
+              reason: 'deleted',
+              rowId: params.rowId,
+              rowLabel: params.rowId,
+              serverUpdatedByEmail: '',
+              serverUpdatedAtMs: Date.now(),
+              conflictFields: [],
+              attemptedPatch: params.patch,
+              serverRow: null,
+            });
+          }
+
+          tx.update(ref, buildWorkspaceUpdatePayload(canonicalEmail, params.patch, params.rowOrder));
+        }),
+      );
+    } catch (error) {
+      if (error instanceof RowConflictError) {
+        throw error;
       }
-
-      tx.update(ref, buildWorkspaceUpdatePayload(params.userEmail, params.patch, params.rowOrder));
-    });
-  } catch (error) {
-    if (error instanceof RowConflictError) {
-      throw error;
+      handleFirestoreError(error, OperationType.UPDATE, docPath, {
+        rowIds: [params.rowId],
+        fields: collectPatchFieldNames(params.patch, params.rowOrder),
+      });
     }
-    handleFirestoreError(error, OperationType.UPDATE, docPath);
+  });
+}
+
+/**
+ * Atualização transacional atômica para 2 linhas vinculadas de uma Ordem Mista
+ * com controle de concorrência otimista (OCC) em ambos os registros.
+ */
+export async function updateLinkedWorkspaceRowsWithConflictCheck(params: {
+  userEmail: string;
+  updates: Array<{
+    rowId: string;
+    patch: PlanRowUpdatePatch;
+    baseFields: Partial<PlanRowFields>;
+    expectedUpdatedAtMs?: number;
+  }>;
+  forceOverwrite?: boolean;
+}): Promise<void> {
+  if (params.updates.length === 0) return;
+
+  // Deduplicate defensively by rowId so a single transaction never updates the same doc twice
+  const mergedUpdatesMap = new Map<
+    string,
+    {
+      rowId: string;
+      patch: PlanRowUpdatePatch;
+      baseFields: Partial<PlanRowFields>;
+      expectedUpdatedAtMs?: number;
+    }
+  >();
+  for (const item of params.updates) {
+    const existing = mergedUpdatesMap.get(item.rowId);
+    if (existing) {
+      mergedUpdatesMap.set(item.rowId, {
+        ...existing,
+        patch: { ...existing.patch, ...item.patch },
+      });
+    } else {
+      mergedUpdatesMap.set(item.rowId, item);
+    }
   }
+  const dedupedUpdates = Array.from(mergedUpdatesMap.values());
+
+  if (dedupedUpdates.length === 1) {
+    const only = dedupedUpdates[0];
+    return updateWorkspaceRowWithConflictCheck({
+      userEmail: params.userEmail,
+      rowId: only.rowId,
+      patch: only.patch,
+      baseFields: only.baseFields,
+      expectedUpdatedAtMs: only.expectedUpdatedAtMs,
+      forceOverwrite: params.forceOverwrite,
+    });
+  }
+
+  return enqueueWorkspaceWrite(async () => {
+    const rowIds = dedupedUpdates.map((u) => u.rowId);
+    const fields = dedupedUpdates.flatMap((u) => collectPatchFieldNames(u.patch));
+    const docPath = `${WORKSPACE_PLAN_COL}/${dedupedUpdates[0].rowId}`;
+    const canonicalEmail = resolveCanonicalUserEmail(params.userEmail);
+    try {
+      await runWithVersionConflictRetry(() =>
+        runTransaction(db, async (tx) => {
+          const refs = dedupedUpdates.map((u) => doc(db, WORKSPACE_PLAN_COL, u.rowId));
+          const snaps = await Promise.all(refs.map((r) => tx.get(r)));
+
+          for (let i = 0; i < dedupedUpdates.length; i += 1) {
+            const u = dedupedUpdates[i];
+            const snap = snaps[i];
+            const serverRow = snap.exists()
+              ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
+              : null;
+
+            if (!params.forceOverwrite) {
+              const conflict = detectRowEditConflict({
+                rowId: u.rowId,
+                editorEmail: canonicalEmail,
+                expectedUpdatedAtMs: u.expectedUpdatedAtMs,
+                baseFields: u.baseFields,
+                attemptedPatch: u.patch,
+                serverRow,
+              });
+              if (conflict) {
+                throw new RowConflictError(conflict);
+              }
+            } else if (!serverRow) {
+              throw new RowConflictError({
+                reason: 'deleted',
+                rowId: u.rowId,
+                rowLabel: u.rowId,
+                serverUpdatedByEmail: '',
+                serverUpdatedAtMs: Date.now(),
+                conflictFields: [],
+                attemptedPatch: u.patch,
+                serverRow: null,
+              });
+            }
+          }
+
+          for (let i = 0; i < dedupedUpdates.length; i += 1) {
+            const u = dedupedUpdates[i];
+            tx.update(refs[i], buildWorkspaceUpdatePayload(canonicalEmail, u.patch));
+          }
+        }),
+      );
+    } catch (error) {
+      if (error instanceof RowConflictError) {
+        throw error;
+      }
+      handleFirestoreError(error, OperationType.UPDATE, docPath, {
+        rowIds,
+        fields,
+      });
+    }
+  });
 }
 
 /**
@@ -1069,94 +1323,167 @@ export async function detectBatchWorkspaceConflict(params: {
   userEmail: string;
   updates: Array<{
     id: string;
-    patch: Partial<PlanRowFields>;
+    patch: PlanRowUpdatePatch;
     baseFields: Partial<PlanRowFields>;
     expectedUpdatedAtMs?: number;
   }>;
 }): Promise<RowEditConflict | null> {
+  const canonicalEmail = resolveCanonicalUserEmail(params.userEmail);
   const targets = params.updates.slice(0, 25);
-  const snaps = await Promise.all(
-    targets.map((u) => getDoc(doc(db, WORKSPACE_PLAN_COL, u.id))),
-  );
-  for (let i = 0; i < targets.length; i += 1) {
-    const target = targets[i];
-    const snap = snaps[i];
-    const serverRow = snap.exists()
-      ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
-      : null;
-    const conflict = detectRowEditConflict({
-      rowId: target.id,
-      editorEmail: params.userEmail,
-      expectedUpdatedAtMs: target.expectedUpdatedAtMs,
-      baseFields: target.baseFields,
-      attemptedPatch: target.patch,
-      serverRow,
+  try {
+    const snaps = await Promise.all(
+      targets.map((u) => getDoc(doc(db, WORKSPACE_PLAN_COL, u.id))),
+    );
+    for (let i = 0; i < targets.length; i += 1) {
+      const target = targets[i];
+      const snap = snaps[i];
+      const serverRow = snap.exists()
+        ? mapWorkspaceRowDoc(snap.id, snap.data() as Record<string, unknown>)
+        : null;
+      const conflict = detectRowEditConflict({
+        rowId: target.id,
+        editorEmail: canonicalEmail,
+        expectedUpdatedAtMs: target.expectedUpdatedAtMs,
+        baseFields: target.baseFields,
+        attemptedPatch: target.patch,
+        serverRow,
+      });
+      if (conflict) return conflict;
+    }
+    return null;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, WORKSPACE_PLAN_COL, {
+      rowIds: targets.map((t) => t.id),
+      fields: targets.flatMap((t) => collectPatchFieldNames(t.patch)),
     });
-    if (conflict) return conflict;
   }
-  return null;
 }
 
 export async function deleteWorkspaceRow(rowId: string): Promise<void> {
-  const docPath = `${WORKSPACE_PLAN_COL}/${rowId}`;
-  try {
-    await deleteDoc(doc(db, WORKSPACE_PLAN_COL, rowId));
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, docPath);
-  }
+  return enqueueWorkspaceWrite(async () => {
+    const docPath = `${WORKSPACE_PLAN_COL}/${rowId}`;
+    try {
+      await deleteDoc(doc(db, WORKSPACE_PLAN_COL, rowId));
+    } catch (error) {
+      handleFirestoreError(error, OperationType.DELETE, docPath, {
+        rowIds: [rowId],
+      });
+    }
+  });
 }
 
 export async function batchUpsertWorkspaceRows(
   uid: string,
   userEmail: string,
   creates: PlanRow[],
-  updates: { id: string; patch: Partial<PlanRowFields>; rowOrder?: number }[],
+  updates: { id: string; patch: PlanRowUpdatePatch; rowOrder?: number }[],
 ): Promise<void> {
-  const ops: Array<
-    | { kind: 'create'; row: PlanRow }
-    | { kind: 'update'; id: string; patch: Partial<PlanRowFields>; rowOrder?: number }
-  > = [
-    ...creates.map((row) => ({ kind: 'create' as const, row })),
-    ...updates.map((u) => ({ kind: 'update' as const, ...u })),
-  ];
+  return enqueueWorkspaceWrite(async () => {
+    const ops: Array<
+      | { kind: 'create'; row: PlanRow }
+      | { kind: 'update'; id: string; patch: PlanRowUpdatePatch; rowOrder?: number }
+    > = [
+      ...creates.map((row) => ({ kind: 'create' as const, row })),
+      ...updates.map((u) => ({ kind: 'update' as const, ...u })),
+    ];
 
-  for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
-    const chunk = ops.slice(i, i + BATCH_LIMIT);
-    const batch = writeBatch(db);
-    for (const op of chunk) {
-      if (op.kind === 'create') {
-        batch.set(
-          doc(db, WORKSPACE_PLAN_COL, op.row.id),
-          buildWorkspaceCreatePayload(uid, userEmail, op.row),
-        );
-      } else {
-        batch.update(
-          doc(db, WORKSPACE_PLAN_COL, op.id),
-          buildWorkspaceUpdatePayload(userEmail, op.patch, op.rowOrder),
-        );
+    for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+      const chunk = ops.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      const chunkRowIds: string[] = [];
+      const chunkFields: string[] = [];
+      for (const op of chunk) {
+        if (op.kind === 'create') {
+          chunkRowIds.push(op.row.id);
+          batch.set(
+            doc(db, WORKSPACE_PLAN_COL, op.row.id),
+            buildWorkspaceCreatePayload(uid, userEmail, op.row),
+          );
+        } else {
+          chunkRowIds.push(op.id);
+          chunkFields.push(...collectPatchFieldNames(op.patch, op.rowOrder));
+          batch.update(
+            doc(db, WORKSPACE_PLAN_COL, op.id),
+            buildWorkspaceUpdatePayload(userEmail, op.patch, op.rowOrder),
+          );
+        }
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, WORKSPACE_PLAN_COL, {
+          rowIds: chunkRowIds,
+          fields: chunkFields,
+        });
       }
     }
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, WORKSPACE_PLAN_COL);
-    }
-  }
+  });
 }
 
 export async function batchDeleteWorkspaceRows(rowIds: string[]): Promise<void> {
-  for (let i = 0; i < rowIds.length; i += BATCH_LIMIT) {
-    const chunk = rowIds.slice(i, i + BATCH_LIMIT);
-    const batch = writeBatch(db);
-    for (const id of chunk) {
-      batch.delete(doc(db, WORKSPACE_PLAN_COL, id));
+  return enqueueWorkspaceWrite(async () => {
+    for (let i = 0; i < rowIds.length; i += BATCH_LIMIT) {
+      const chunk = rowIds.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      for (const id of chunk) {
+        batch.delete(doc(db, WORKSPACE_PLAN_COL, id));
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.DELETE, WORKSPACE_PLAN_COL, {
+          rowIds: chunk,
+        });
+      }
     }
-    try {
-      await batch.commit();
-    } catch (error) {
-      handleFirestoreError(error, OperationType.DELETE, WORKSPACE_PLAN_COL);
+  });
+}
+
+/**
+ * Exclui linhas selecionadas e desvincula atomicamente eventuais linhas remanescentes
+ * de Ordens Mistas cujas parceiras foram excluídas, preservando todos os dados das sobreviventes.
+ */
+export async function deleteAndUnlinkWorkspaceRows(
+  userEmail: string,
+  deleteIds: string[],
+  unlinkUpdates: Array<{ id: string; patch: PlanRowUpdatePatch }>,
+): Promise<void> {
+  return enqueueWorkspaceWrite(async () => {
+    const ops: Array<
+      | { kind: 'delete'; id: string }
+      | { kind: 'unlink'; id: string; patch: PlanRowUpdatePatch }
+    > = [
+      ...deleteIds.map((id) => ({ kind: 'delete' as const, id })),
+      ...unlinkUpdates.map((u) => ({ kind: 'unlink' as const, id: u.id, patch: u.patch })),
+    ];
+
+    for (let i = 0; i < ops.length; i += BATCH_LIMIT) {
+      const chunk = ops.slice(i, i + BATCH_LIMIT);
+      const batch = writeBatch(db);
+      const chunkRowIds: string[] = [];
+      const chunkFields: string[] = [];
+      for (const op of chunk) {
+        chunkRowIds.push(op.id);
+        if (op.kind === 'delete') {
+          batch.delete(doc(db, WORKSPACE_PLAN_COL, op.id));
+        } else {
+          chunkFields.push(...collectPatchFieldNames(op.patch));
+          batch.update(
+            doc(db, WORKSPACE_PLAN_COL, op.id),
+            buildWorkspaceUpdatePayload(userEmail, op.patch),
+          );
+        }
+      }
+      try {
+        await batch.commit();
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, WORKSPACE_PLAN_COL, {
+          rowIds: chunkRowIds,
+          fields: chunkFields,
+        });
+      }
     }
-  }
+  });
 }
 
 export function subscribeWorkspaceProducts(
@@ -1216,7 +1543,7 @@ export async function saveWorkspaceProduct(
   isNew: boolean,
 ): Promise<void> {
   const docPath = `${WORKSPACE_PRODUCTS_COL}/${product.id}`;
-  const cleanEmail = userEmail.trim().toLowerCase().slice(0, 100);
+  const cleanEmail = resolveCanonicalUserEmail(userEmail);
   const cleanVariants = product.skuPaVariants
     .map((v) => ({
       market: v.market.trim().slice(0, 60),
@@ -1266,7 +1593,7 @@ export async function batchSeedWorkspaceProducts(
   userEmail: string,
   products: ProductCatalogEntry[],
 ): Promise<void> {
-  const cleanEmail = userEmail.trim().toLowerCase().slice(0, 100);
+  const cleanEmail = resolveCanonicalUserEmail(userEmail);
   const batch = writeBatch(db);
   for (const product of products.slice(0, 200)) {
     const cleanVariants = product.skuPaVariants
@@ -1389,47 +1716,52 @@ export async function applySapUpdatesAndAuditWorkspace(
       'Limite de 490 atualizações por importação atômica excedido. Divida o relatório SAP em arquivos menores.',
     );
   }
-  const cleanEmail = userEmail.trim().toLowerCase().slice(0, 100);
-  const batch = writeBatch(db);
-  for (const op of ops) {
-    batch.update(doc(db, WORKSPACE_PLAN_COL, op.rowId), {
-      updatedByEmail: cleanEmail,
-      volumeRealizadoPiDoses: normalizeCellString(op.newVolumeRealizadoPiDoses, 'volumeRealizadoPiDoses'),
-      ...(op.shouldUpdateStatusPi
-        ? { statusPi: normalizeCellString(op.newStatusPi, 'statusPi') }
-        : {}),
-      updatedAt: serverTimestamp(),
+  return enqueueWorkspaceWrite(async () => {
+    const cleanEmail = resolveCanonicalUserEmail(userEmail);
+    const batch = writeBatch(db);
+    for (const op of ops) {
+      batch.update(doc(db, WORKSPACE_PLAN_COL, op.rowId), {
+        updatedByEmail: cleanEmail,
+        volumeRealizadoPiDoses: normalizeCellString(op.newVolumeRealizadoPiDoses, 'volumeRealizadoPiDoses'),
+        ...(op.shouldUpdateStatusPi
+          ? { statusPi: normalizeCellString(op.newStatusPi, 'statusPi') }
+          : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, WORKSPACE_SAP_PI_COL, record.id), {
+      workspaceId: WORKSPACE_ID,
+      ownerId: uid,
+      fileName: record.fileName.slice(0, 240),
+      userEmail: cleanEmail,
+      userName: record.userName.slice(0, 160),
+      totalSapRows: Math.max(0, Math.min(100000, Math.round(record.totalSapRows))),
+      matchedInBase: Math.max(0, Math.min(100000, Math.round(record.matchedInBase))),
+      updatedCount: Math.max(0, Math.min(100000, Math.round(record.updatedCount))),
+      unchangedCount: Math.max(0, Math.min(100000, Math.round(record.unchangedCount))),
+      notFoundCount: Math.max(0, Math.min(100000, Math.round(record.notFoundCount))),
+      inconsistencyCount: Math.max(0, Math.min(100000, Math.round(record.inconsistencyCount))),
+      changes: record.changes.slice(0, 490).map((c) => ({
+        rowId: c.rowId.slice(0, 128),
+        ordemPi: c.ordemPi.slice(0, 120),
+        skuPi: c.skuPi.slice(0, 120),
+        produto: c.produto.slice(0, 240),
+        previousValue: c.previousValue.slice(0, 64),
+        newValue: c.newValue.slice(0, 64),
+        previousStatusPi: (c.previousStatusPi ?? '').slice(0, 64),
+        newStatusPi: (c.newStatusPi ?? '').slice(0, 64),
+      })),
+      importedAt: serverTimestamp(),
     });
-  }
-  batch.set(doc(db, WORKSPACE_SAP_PI_COL, record.id), {
-    workspaceId: WORKSPACE_ID,
-    ownerId: uid,
-    fileName: record.fileName.slice(0, 240),
-    userEmail: cleanEmail,
-    userName: record.userName.slice(0, 160),
-    totalSapRows: Math.max(0, Math.min(100000, Math.round(record.totalSapRows))),
-    matchedInBase: Math.max(0, Math.min(100000, Math.round(record.matchedInBase))),
-    updatedCount: Math.max(0, Math.min(100000, Math.round(record.updatedCount))),
-    unchangedCount: Math.max(0, Math.min(100000, Math.round(record.unchangedCount))),
-    notFoundCount: Math.max(0, Math.min(100000, Math.round(record.notFoundCount))),
-    inconsistencyCount: Math.max(0, Math.min(100000, Math.round(record.inconsistencyCount))),
-    changes: record.changes.slice(0, 490).map((c) => ({
-      rowId: c.rowId.slice(0, 128),
-      ordemPi: c.ordemPi.slice(0, 120),
-      skuPi: c.skuPi.slice(0, 120),
-      produto: c.produto.slice(0, 240),
-      previousValue: c.previousValue.slice(0, 64),
-      newValue: c.newValue.slice(0, 64),
-      previousStatusPi: (c.previousStatusPi ?? '').slice(0, 64),
-      newStatusPi: (c.newStatusPi ?? '').slice(0, 64),
-    })),
-    importedAt: serverTimestamp(),
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, WORKSPACE_SAP_PI_COL, {
+        rowIds: ops.map((o) => o.rowId),
+        fields: ['volumeRealizadoPiDoses', 'statusPi'],
+      });
+    }
   });
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, WORKSPACE_SAP_PI_COL);
-  }
 }
 
 export function subscribeWorkspaceSapPaImportHistory(
@@ -1511,57 +1843,62 @@ export async function applySapPaUpdatesAndAuditWorkspace(
       'Limite de 490 atualizações por operação atômica excedido. Divida o relatório SAP em arquivos menores.',
     );
   }
-  const cleanEmail = userEmail.trim().toLowerCase().slice(0, 100);
-  const batch = writeBatch(db);
-  for (const op of ops) {
-    batch.update(doc(db, WORKSPACE_PLAN_COL, op.rowId), {
-      updatedByEmail: cleanEmail,
-      volumePaSh: normalizeCellString(op.newVolumePaSh, 'volumePaSh'),
-      volumePaDoses: normalizeCellString(op.newVolumePaDoses, 'volumePaDoses'),
-      volumePaL: normalizeCellString(op.newVolumePaL, 'volumePaL'),
-      ...(op.shouldUpdateDate
-        ? { dataRealizadoPa: normalizeCellString(op.newDataRealizadoPa, 'dataRealizadoPa') }
-        : {}),
-      ...(op.shouldUpdateStatusPa
-        ? { statusPa: normalizeCellString(op.newStatusPa, 'statusPa') }
-        : {}),
-      updatedAt: serverTimestamp(),
+  return enqueueWorkspaceWrite(async () => {
+    const cleanEmail = resolveCanonicalUserEmail(userEmail);
+    const batch = writeBatch(db);
+    for (const op of ops) {
+      batch.update(doc(db, WORKSPACE_PLAN_COL, op.rowId), {
+        updatedByEmail: cleanEmail,
+        volumePaSh: normalizeCellString(op.newVolumePaSh, 'volumePaSh'),
+        volumePaDoses: normalizeCellString(op.newVolumePaDoses, 'volumePaDoses'),
+        volumePaL: normalizeCellString(op.newVolumePaL, 'volumePaL'),
+        ...(op.shouldUpdateDate
+          ? { dataRealizadoPa: normalizeCellString(op.newDataRealizadoPa, 'dataRealizadoPa') }
+          : {}),
+        ...(op.shouldUpdateStatusPa
+          ? { statusPa: normalizeCellString(op.newStatusPa, 'statusPa') }
+          : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, WORKSPACE_SAP_PA_COL, record.id), {
+      workspaceId: WORKSPACE_ID,
+      ownerId: uid,
+      fileName: record.fileName.slice(0, 240),
+      userEmail: cleanEmail,
+      userName: record.userName.slice(0, 160),
+      totalSapRows: Math.max(0, Math.min(100000, Math.round(record.totalSapRows))),
+      validatedCount: Math.max(0, Math.min(100000, Math.round(record.validatedCount))),
+      updatedCount: Math.max(0, Math.min(100000, Math.round(record.updatedCount))),
+      unchangedCount: Math.max(0, Math.min(100000, Math.round(record.unchangedCount))),
+      notFoundCount: Math.max(0, Math.min(100000, Math.round(record.notFoundCount))),
+      divergenceCount: Math.max(0, Math.min(100000, Math.round(record.divergenceCount))),
+      changes: record.changes.slice(0, 490).map((c) => ({
+        rowId: c.rowId.slice(0, 128),
+        ordemPa: c.ordemPa.slice(0, 120),
+        skuPa: c.skuPa.slice(0, 120),
+        produto: c.produto.slice(0, 240),
+        previousSh: c.previousSh.slice(0, 64),
+        newSh: c.newSh.slice(0, 64),
+        previousDoses: c.previousDoses.slice(0, 64),
+        newDoses: c.newDoses.slice(0, 64),
+        previousL: c.previousL.slice(0, 64),
+        newL: c.newL.slice(0, 64),
+        previousDataRealizadoPa: c.previousDataRealizadoPa.slice(0, 32),
+        newDataRealizadoPa: c.newDataRealizadoPa.slice(0, 32),
+        previousStatusPa: (c.previousStatusPa ?? '').slice(0, 64),
+        newStatusPa: (c.newStatusPa ?? '').slice(0, 64),
+      })),
+      importedAt: serverTimestamp(),
     });
-  }
-  batch.set(doc(db, WORKSPACE_SAP_PA_COL, record.id), {
-    workspaceId: WORKSPACE_ID,
-    ownerId: uid,
-    fileName: record.fileName.slice(0, 240),
-    userEmail: cleanEmail,
-    userName: record.userName.slice(0, 160),
-    totalSapRows: Math.max(0, Math.min(100000, Math.round(record.totalSapRows))),
-    validatedCount: Math.max(0, Math.min(100000, Math.round(record.validatedCount))),
-    updatedCount: Math.max(0, Math.min(100000, Math.round(record.updatedCount))),
-    unchangedCount: Math.max(0, Math.min(100000, Math.round(record.unchangedCount))),
-    notFoundCount: Math.max(0, Math.min(100000, Math.round(record.notFoundCount))),
-    divergenceCount: Math.max(0, Math.min(100000, Math.round(record.divergenceCount))),
-    changes: record.changes.slice(0, 490).map((c) => ({
-      rowId: c.rowId.slice(0, 128),
-      ordemPa: c.ordemPa.slice(0, 120),
-      skuPa: c.skuPa.slice(0, 120),
-      produto: c.produto.slice(0, 240),
-      previousSh: c.previousSh.slice(0, 64),
-      newSh: c.newSh.slice(0, 64),
-      previousDoses: c.previousDoses.slice(0, 64),
-      newDoses: c.newDoses.slice(0, 64),
-      previousL: c.previousL.slice(0, 64),
-      newL: c.newL.slice(0, 64),
-      previousDataRealizadoPa: c.previousDataRealizadoPa.slice(0, 32),
-      newDataRealizadoPa: c.newDataRealizadoPa.slice(0, 32),
-      previousStatusPa: (c.previousStatusPa ?? '').slice(0, 64),
-      newStatusPa: (c.newStatusPa ?? '').slice(0, 64),
-    })),
-    importedAt: serverTimestamp(),
+    try {
+      await batch.commit();
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, WORKSPACE_SAP_PA_COL, {
+        rowIds: ops.map((o) => o.rowId),
+        fields: ['volumePaSh', 'volumePaDoses', 'volumePaL', 'dataRealizadoPa', 'statusPa'],
+      });
+    }
   });
-  try {
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, WORKSPACE_SAP_PA_COL);
-  }
 }
 

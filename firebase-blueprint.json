@@ -145,6 +145,10 @@
         "perdaPaDoses": { "type": "string", "description": "34. Volume (Doses) (PA)", "maxLength": 64 },
         "tipoPerdaPa": { "type": "string", "description": "35. Tipo de perda (PA)", "maxLength": 160 },
         "comentariosPa": { "type": "string", "description": "36. Comentários (PA)", "maxLength": 2000 },
+        "mixedOrderGroupId": { "type": "string", "description": "Identificador interno de vínculo de Ordem Mista (não exibido como coluna).", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]*$" },
+        "mixedOrderDestination": { "type": "string", "description": "Papel interno da linha na Ordem Mista (exportacao, nacional ou vazio).", "enum": ["", "exportacao", "nacional"] },
+        "mixedOrderMarket": { "type": "string", "description": "Mercado interno da linha na Ordem Mista (PY, EU, BR ou vazio).", "enum": ["", "PY", "EU", "BR"] },
+        "mixedOrderTotalPiDoses": { "type": "string", "description": "Volume total planejado de PI (Doses) de referência para a Ordem Mista.", "maxLength": 64 },
         "createdAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na criação (imutável)." },
         "updatedAt": { "type": "string", "format": "date-time", "description": "Timestamp do servidor na última atualização." }
       },
@@ -278,6 +282,21 @@
         "importedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["workspaceId", "ownerId", "fileName", "userEmail", "userName", "totalSapRows", "validatedCount", "updatedCount", "unchangedCount", "notFoundCount", "divergenceCount", "changes", "importedAt"]
+    },
+    "WorkspaceAnnualProjection": {
+      "title": "WorkspaceAnnualProjection",
+      "description": "Projeção anual (Jan-Dez) editável por produto para PI (HALB) e PA (FERT), armazenada de forma independente da base principal workspacePlanRows.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "maxLength": 32 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByEmail": { "type": "string", "minLength": 5, "maxLength": 100 },
+        "year": { "type": "string", "minLength": 4, "maxLength": 4, "pattern": "^[0-9]{4}$" },
+        "entriesJson": { "type": "string", "maxLength": 120000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["workspaceId", "ownerId", "updatedByEmail", "year", "entriesJson", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -304,6 +323,10 @@
     "/workspaceSapPaImports/{importId}": {
       "schema": { "$ref": "#/entities/WorkspaceSapPaImportAudit" },
       "description": "Histórico imutável compartilhado de importações SAP PA."
+    },
+    "/workspaceAnnualProjections/{projectionId}": {
+      "schema": { "$ref": "#/entities/WorkspaceAnnualProjection" },
+      "description": "Projeções anuais compartilhadas (Jan-Dez) por produto para Controle de Avanço (PI e PA)."
     },
     "/users/{userId}/planRows/{rowId}": {
       "schema": { "$ref": "#/entities/ProductionPlanRow" },

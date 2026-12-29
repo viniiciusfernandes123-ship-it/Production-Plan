@@ -62,8 +62,17 @@ export function normalizeCellString(value: unknown, key: PlanFieldKey): string {
   if (value === null || value === undefined) return '';
   const col = PLAN_COLUMN_MAP[key];
   let str = String(value);
-  // Remove trailing \r from pasted Excel cells
+  // Remove carriage returns from pasted Excel cells
   str = str.replace(/\r/g, '');
+  // Guard against raw tab/newline separators leaking into a single cell
+  if (col.kind === 'longtext') {
+    str = str.replace(/\t+/g, ' ');
+  } else {
+    str = str.replace(/[\t\n]+/g, ' ');
+    if (col.kind === 'code' || col.kind === 'date' || col.kind === 'status' || col.kind === 'number') {
+      str = str.trim();
+    }
+  }
   // Never store pt-BR thousand separator dots in numeric columns (codes keep raw format verbatim)
   if (col.kind === 'number') {
     str = stripThousandSeparatorsForStorage(str);

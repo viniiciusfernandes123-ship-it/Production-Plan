@@ -25,47 +25,101 @@ export enum OperationType {
   WRITE = 'write',
 }
 
-export interface FirestoreErrorInfo {
-  error: string;
-  operationType: OperationType;
+export interface FirestoreDiagnosticContext {
+  rowIds?: string[];
+  fields?: string[];
+}
+
+export interface FirestoreDiagnosticInfo {
+  code: string;
+  operation: OperationType;
   path: string | null;
-  authInfo: {
-    userId?: string | null;
-    email?: string | null;
-    emailVerified?: boolean | null;
-    isAnonymous?: boolean | null;
-    tenantId?: string | null;
-    providerInfo?: {
-      providerId?: string | null;
-      email?: string | null;
-    }[];
-  };
+  rowIds: string[];
+  fields: string[];
+  hasAuthenticatedSession: boolean;
+  emailVerified: boolean;
+}
+
+export class FirestoreOperationError extends Error {
+  readonly code: string;
+  readonly operationType: OperationType;
+  readonly path: string | null;
+  readonly rowIds: string[];
+  readonly fields: string[];
+
+  constructor(
+    message: string,
+    info: {
+      code: string;
+      operationType: OperationType;
+      path: string | null;
+      rowIds: string[];
+      fields: string[];
+    },
+  ) {
+    super(message);
+    this.name = 'FirestoreOperationError';
+    this.code = info.code;
+    this.operationType = info.operationType;
+    this.path = info.path;
+    this.rowIds = info.rowIds;
+    this.fields = info.fields;
+  }
+}
+
+function extractFirestoreErrorCode(error: unknown): string {
+  if (
+    typeof error === 'object' &&
+    error !== null &&
+    'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string' &&
+    (error as { code: string }).code.trim() !== ''
+  ) {
+    return (error as { code: string }).code.trim();
+  }
+  const msg = (error instanceof Error ? error.message : String(error)).toLowerCase();
+  if (msg.includes('permission-denied') || msg.includes('missing or insufficient permissions')) {
+    return 'permission-denied';
+  }
+  if (msg.includes('failed-precondition')) return 'failed-precondition';
+  if (msg.includes('aborted')) return 'aborted';
+  if (msg.includes('unavailable') || msg.includes('offline')) return 'unavailable';
+  if (msg.includes('deadline-exceeded')) return 'deadline-exceeded';
+  if (msg.includes('not-found')) return 'not-found';
+  if (msg.includes('invalid-argument')) return 'invalid-argument';
+  return 'unknown';
 }
 
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
   path: string | null,
+  diagnostic?: FirestoreDiagnosticContext,
 ): never {
-  const errInfo: FirestoreErrorInfo = {
-    error: error instanceof Error ? error.message : String(error),
-    authInfo: {
-      userId: auth.currentUser?.uid,
-      email: auth.currentUser?.email,
-      emailVerified: auth.currentUser?.emailVerified,
-      isAnonymous: auth.currentUser?.isAnonymous,
-      tenantId: auth.currentUser?.tenantId,
-      providerInfo:
-        auth.currentUser?.providerData?.map((provider) => ({
-          providerId: provider.providerId,
-          email: provider.email,
-        })) || [],
-    },
+  const code = extractFirestoreErrorCode(error);
+  const rawMessage = error instanceof Error ? error.message : String(error);
+  const rowIds = Array.from(new Set((diagnostic?.rowIds ?? []).filter(Boolean))).slice(0, 20);
+  const fields = Array.from(new Set((diagnostic?.fields ?? []).filter(Boolean))).slice(0, 40);
+
+  // Structured console diagnostics intentionally omit sensitive user data (email, uid, tokens).
+  const diagnosticInfo: FirestoreDiagnosticInfo = {
+    code,
+    operation: operationType,
+    path,
+    rowIds,
+    fields,
+    hasAuthenticatedSession: Boolean(auth.currentUser),
+    emailVerified: Boolean(auth.currentUser?.emailVerified),
+  };
+  console.error('[Plano PCP][Firestore]', diagnosticInfo);
+
+  throw new FirestoreOperationError(rawMessage, {
+    code,
     operationType,
     path,
-  };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
-  throw new Error(JSON.stringify(errInfo));
+    rowIds,
+    fields,
+  });
 }
 
 export async function testConnection(): Promise<void> {

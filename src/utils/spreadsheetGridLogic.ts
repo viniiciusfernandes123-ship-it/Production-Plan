@@ -205,6 +205,17 @@ export function parseClipboardTsv(rawText: string): string[][] {
   return rows;
 }
 
+/**
+ * Detects whether raw clipboard text represents a multi-cell Excel/Sheets block
+ * (contains tab column separators or spans 2+ rows after stripping a trailing newline).
+ */
+export function isMultiCellClipboardText(raw: string): boolean {
+  if (!raw) return false;
+  if (raw.includes('\t')) return true;
+  const matrix = parseClipboardTsv(raw);
+  return matrix.length > 1 || (matrix.length === 1 && matrix[0].length > 1);
+}
+
 function escapeTsvCell(val: string): string {
   if (val.includes('\t') || val.includes('\n') || val.includes('\r') || val.includes('"')) {
     return `"${val.replace(/"/g, '""')}"`;
